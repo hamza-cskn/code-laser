@@ -46,12 +46,35 @@ func Execute(cfg Config) (Report, error) {
 	report.Stats.Depth = cfg.Depth
 	report.Stats.MaxNodes = cfg.MaxNodes
 
+	attempts := 1
+	if backend == "jdtls" {
+		attempts = 3
+	}
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Retrying %s after language server exit (attempt %d/%d)", backend, attempt, attempts))
+			time.Sleep(time.Duration(attempt) * time.Second)
+		}
+		if err := executeWithLSP(cfg, &report, loc, root, lang, backend); err != nil {
+			lastErr = err
+			if backend == "jdtls" && isTransientLSPExit(err) && attempt < attempts {
+				continue
+			}
+			return report, err
+		}
+		return report, nil
+	}
+	return report, lastErr
+}
+
+func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, backend string) error {
 	ctx, cancel := withTimeout(context.Background())
 	defer cancel()
 
 	lsp, err := newLSPClient(ctx, backend, root)
 	if err != nil {
-		return report, err
+		return err
 	}
 	defer lsp.close()
 
@@ -60,14 +83,14 @@ func Execute(cfg Config) (Report, error) {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to open document in language server: %v", err))
 	}
 	if backend == "jdtls" {
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(2 * time.Second)
 	}
 	items, err := prepareCallHierarchyWithFallback(lsp, uri, loc.AbsFile, loc.Line1, root, !cfg.IncludeExternal)
 	if err != nil {
-		return report, err
+		return err
 	}
 	if len(items) == 0 {
-		return report, fmt.Errorf("No call hierarchy available at %s:%d.\n\nPossible reasons:\n  - line is not inside a function/method\n  - language server does not support call hierarchy\n  - project failed to load\n  - file has syntax errors", loc.RelFile, loc.Line1)
+		return fmt.Errorf("No call hierarchy available at %s:%d.\n\nPossible reasons:\n  - line is not inside a function/method\n  - language server does not support call hierarchy\n  - project failed to load\n  - file has syntax errors", loc.RelFile, loc.Line1)
 	}
 
 	targetItem := pickBestItem(items, loc.Line1-1)
@@ -99,7 +122,7 @@ func Execute(cfg Config) (Report, error) {
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionDownstream {
 		down, hitMax, err := walkDownstream(ctx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal)
 		if err != nil {
-			return report, fmt.Errorf("Error: failed to resolve downstream calls: %v", err)
+			return fmt.Errorf("Error: failed to resolve downstream calls: %v", err)
 		}
 		report.Downstream = down
 		if hitMax {
@@ -110,7 +133,7 @@ func Execute(cfg Config) (Report, error) {
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionUpstream {
 		up, hitMax, err := walkUpstream(ctx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal)
 		if err != nil {
-			return report, fmt.Errorf("Error: failed to resolve upstream callers: %v", err)
+			return fmt.Errorf("Error: failed to resolve upstream callers: %v", err)
 		}
 		report.Upstream = up
 		if hitMax {
@@ -119,7 +142,15 @@ func Execute(cfg Config) (Report, error) {
 	}
 
 	report.Stats.NodesVisited = len(visitedCount)
-	return report, nil
+	return nil
+}
+
+func isTransientLSPExit(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "EOF")
 }
 
 func lspLanguageID(language string) string {
