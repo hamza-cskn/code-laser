@@ -54,12 +54,14 @@ func Execute(cfg Config) (Report, error) {
 	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
+		attemptStart := time.Now()
 		if attempt > 1 {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("Retrying %s after language server exit (attempt %d/%d)", backend, attempt, attempts))
 			time.Sleep(time.Duration(attempt) * time.Second)
 		}
 		if err := executeWithLSP(cfg, &report, loc, root, lang, backend); err != nil {
 			lastErr = err
+			debugPrint(cfg, "attempt=%d backend=%s status=error duration_ms=%d err=%v", attempt, backend, time.Since(attemptStart).Milliseconds(), err)
 			if backend == "jdtls" && isTransientLSPExit(err) {
 				if attempt == attempts {
 					break
@@ -68,6 +70,7 @@ func Execute(cfg Config) (Report, error) {
 			}
 			return report, err
 		}
+		debugPrint(cfg, "attempt=%d backend=%s status=ok duration_ms=%d", attempt, backend, time.Since(attemptStart).Milliseconds())
 		return report, nil
 	}
 	if cfg.NoFallback {
@@ -111,31 +114,47 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	initCtx, initCancel := context.WithTimeout(context.Background(), cfg.InitTimeout)
 	defer initCancel()
 
+	spawnStart := time.Now()
 	lsp, err := newLSPClient(initCtx, backend, root, cfg)
 	if err != nil {
 		return err
 	}
 	defer lsp.close()
+	if lsp.debug != nil {
+		lsp.debug.logf("phase=spawn_and_initialize duration_ms=%d", time.Since(spawnStart).Milliseconds())
+	}
 
 	uri := pathToURI(loc.AbsFile)
+	didOpenStart := time.Now()
 	if err := lsp.didOpen(uri, lspLanguageID(lang), loc.AbsFile); err != nil {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to open document in language server: %v", err))
 	}
+	if lsp.debug != nil {
+		lsp.debug.logf("phase=didOpen duration_ms=%d", time.Since(didOpenStart).Milliseconds())
+	}
 	indexCtx, indexCancel := context.WithTimeout(context.Background(), cfg.IndexTimeout)
 	defer indexCancel()
+	indexStart := time.Now()
 	if err := lsp.waitReady(indexCtx, backend); err != nil {
 		if errors.Is(err, errIndexTimeout) {
 			return errIndexTimeout
 		}
 		return err
 	}
+	if lsp.debug != nil {
+		lsp.debug.logf("phase=index_wait duration_ms=%d", time.Since(indexStart).Milliseconds())
+	}
 
 	traversalCtx, traversalCancel := context.WithTimeout(context.Background(), cfg.TraversalTimeout)
 	defer traversalCancel()
 
+	prepareStart := time.Now()
 	items, err := prepareCallHierarchyWithFallback(traversalCtx, lsp, uri, loc.AbsFile, loc.Line1, root, !cfg.IncludeExternal, cfg.RequestTimeout)
 	if err != nil {
 		return err
+	}
+	if lsp.debug != nil {
+		lsp.debug.logf("phase=prepareCallHierarchy duration_ms=%d", time.Since(prepareStart).Milliseconds())
 	}
 	if len(items) == 0 {
 		return fmt.Errorf("No call hierarchy available at %s:%d.\n\nPossible reasons:\n  - line is not inside a function/method\n  - language server does not support call hierarchy\n  - project failed to load\n  - file has syntax errors", loc.RelFile, loc.Line1)
@@ -168,9 +187,13 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	visitedCount := map[string]struct{}{}
 
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionDownstream {
+		dfsStart := time.Now()
 		down, hitMax, err := walkDownstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout)
 		if err != nil {
 			return fmt.Errorf("Error: failed to resolve downstream calls: %v", err)
+		}
+		if lsp.debug != nil {
+			lsp.debug.logf("phase=dfs_downstream duration_ms=%d edges=%d", time.Since(dfsStart).Milliseconds(), len(down))
 		}
 		report.Downstream = down
 		if hitMax {
@@ -179,9 +202,13 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	}
 
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionUpstream {
+		dfsStart := time.Now()
 		up, hitMax, err := walkUpstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout)
 		if err != nil {
 			return fmt.Errorf("Error: failed to resolve upstream callers: %v", err)
+		}
+		if lsp.debug != nil {
+			lsp.debug.logf("phase=dfs_upstream duration_ms=%d edges=%d", time.Since(dfsStart).Milliseconds(), len(up))
 		}
 		report.Upstream = up
 		if hitMax {

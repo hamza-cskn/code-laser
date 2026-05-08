@@ -34,6 +34,13 @@ func (d *debugLogger) close() {
 	_ = d.file.Close()
 }
 
+func debugPrint(cfg Config, format string, args ...interface{}) {
+	if !cfg.Debug {
+		return
+	}
+	_, _ = fmt.Fprintf(os.Stderr, "DEBUG "+format+"\n", args...)
+}
+
 func (d *debugLogger) logf(format string, args ...interface{}) {
 	if d == nil || d.file == nil {
 		return

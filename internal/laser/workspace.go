@@ -20,6 +20,7 @@ func sweepJDTLSWorkspaces(cfg Config) {
 	for _, base := range baseDirs {
 		entries, err := os.ReadDir(base)
 		if err != nil {
+			debugPrint(cfg, "sweep skip base=%s err=%v", base, err)
 			continue
 		}
 		for _, entry := range entries {
@@ -28,13 +29,22 @@ func sweepJDTLSWorkspaces(cfg Config) {
 			}
 			dir := filepath.Join(base, entry.Name())
 			if isWorkspaceLocked(dir) {
+				debugPrint(cfg, "sweep skip locked dir=%s", dir)
 				continue
 			}
 			st, err := os.Stat(dir)
-			if err != nil || st.ModTime().After(cutoff) {
+			if err != nil {
+				debugPrint(cfg, "sweep stat failed dir=%s err=%v", dir, err)
 				continue
 			}
-			_ = os.RemoveAll(dir)
+			if st.ModTime().After(cutoff) {
+				continue
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				debugPrint(cfg, "sweep remove failed dir=%s err=%v", dir, err)
+				continue
+			}
+			debugPrint(cfg, "sweep removed dir=%s", dir)
 		}
 	}
 }

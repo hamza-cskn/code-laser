@@ -28,10 +28,10 @@ type lspClient struct {
 	stderr *safeBuffer
 	cfg    Config
 
-	id      int64
-	writeMu sync.Mutex
+	id        int64
+	writeMu   sync.Mutex
 	pendingMu sync.Mutex
-	pending map[int64]chan responseEnvelope
+	pending   map[int64]chan responseEnvelope
 
 	notifications chan json.RawMessage
 	done          chan struct{}
@@ -154,6 +154,7 @@ var (
 )
 
 func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspClient, error) {
+	startAt := time.Now()
 	path, err := resolveBackendPath(backend)
 	if err != nil {
 		if backend == "gopls" {
@@ -203,12 +204,14 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 		}
 		return nil, fmt.Errorf("Error: failed to start %s.\n\nCommand:\n  %s\n\nReason:\n  %v", backend, backend, err)
 	}
+	startedAt := time.Now()
 
 	var dbg *debugLogger
 	if cfg.Debug {
 		dbg, _ = newDebugLogger()
 		if dbg != nil {
 			dbg.logf("lsp-start backend=%s pid=%d root=%s", backend, cmd.Process.Pid, root)
+			dbg.logf("phase=spawn duration_ms=%d", startedAt.Sub(startAt).Milliseconds())
 		}
 	}
 
@@ -225,9 +228,14 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 		debug:         dbg,
 	}
 	go c.readLoop()
+	initAt := time.Now()
 	if err := c.initialize(ctx, root); err != nil {
 		_ = c.close()
 		return nil, c.withServerError(err)
+	}
+	if c.debug != nil {
+		c.debug.logf("phase=initialize duration_ms=%d", time.Since(initAt).Milliseconds())
+		c.debug.logf("phase=new_client_total duration_ms=%d", time.Since(startAt).Milliseconds())
 	}
 	if backend == "jdtls" {
 		_ = touchWorkspaceSentinel(root)
@@ -301,7 +309,7 @@ func lockWorkspace(dataDir string, wait time.Duration) (*os.File, bool, error) {
 		return nil, false, nil
 	}
 
-deadline := time.Now().Add(wait)
+	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
 		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
 			return f, true, nil
