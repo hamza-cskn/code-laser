@@ -56,6 +56,12 @@ func Execute(cfg Config) (Report, error) {
 	defer lsp.close()
 
 	uri := pathToURI(loc.AbsFile)
+	if err := lsp.didOpen(uri, lspLanguageID(lang), loc.AbsFile); err != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to open document in language server: %v", err))
+	}
+	if backend == "jdtls" {
+		time.Sleep(500 * time.Millisecond)
+	}
 	items, err := prepareCallHierarchyWithFallback(lsp, uri, loc.AbsFile, loc.Line1, root, !cfg.IncludeExternal)
 	if err != nil {
 		return report, err
@@ -114,6 +120,23 @@ func Execute(cfg Config) (Report, error) {
 
 	report.Stats.NodesVisited = len(visitedCount)
 	return report, nil
+}
+
+func lspLanguageID(language string) string {
+	switch language {
+	case "go":
+		return "go"
+	case "java":
+		return "java"
+	case "typescript":
+		return "typescript"
+	case "javascript":
+		return "javascript"
+	case "rust":
+		return "rust"
+	default:
+		return language
+	}
 }
 
 func prepareCallHierarchyWithFallback(c *lspClient, uri, absFile string, line1 int, root string, preferInternal bool) ([]lspCallHierarchyItem, error) {

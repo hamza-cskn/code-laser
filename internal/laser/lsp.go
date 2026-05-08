@@ -269,6 +269,22 @@ func (c *lspClient) prepareCallHierarchy(uri string, line0, char0 int) ([]lspCal
 	return items, nil
 }
 
+func (c *lspClient) didOpen(uri, languageID, path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	params := map[string]interface{}{
+		"textDocument": map[string]interface{}{
+			"uri":        uri,
+			"languageId": languageID,
+			"version":    1,
+			"text":       string(data),
+		},
+	}
+	return c.notify("textDocument/didOpen", params)
+}
+
 func (c *lspClient) incoming(item lspCallHierarchyItem) ([]lspIncomingCall, error) {
 	res, err := c.request("callHierarchy/incomingCalls", map[string]interface{}{"item": item})
 	if err != nil {
