@@ -18,6 +18,8 @@ func Render(r Report, format Format) (string, error) {
 		return string(b), nil
 	case FormatMarkdown:
 		return renderMarkdown(r), nil
+	case FormatCompact:
+		return renderCompact(r), nil
 	default:
 		return "", fmt.Errorf("unsupported output format: %s", format)
 	}
@@ -38,6 +40,15 @@ func renderMarkdown(r Report) string {
 	b.WriteString(fmt.Sprintf("- Root: `%s`\n", pathForDisplay(r.Project.Root, showAbsPath)))
 	b.WriteString(fmt.Sprintf("- Language: `%s`\n", r.Project.Language))
 	b.WriteString(fmt.Sprintf("- Backend: `%s`\n\n", r.Project.Backend))
+
+	b.WriteString("## Status\n\n")
+	b.WriteString(fmt.Sprintf("- Mode: `%s`\n", r.Status.Mode))
+	b.WriteString(fmt.Sprintf("- Confidence: `%s`\n", r.Status.Confidence))
+	b.WriteString(fmt.Sprintf("- Complete: `%t`\n", r.Status.Complete))
+	if r.Status.Reason != "" {
+		b.WriteString(fmt.Sprintf("- Reason: `%s`\n", r.Status.Reason))
+	}
+	b.WriteString("\n")
 
 	b.WriteString("## Target\n\n")
 	b.WriteString(fmt.Sprintf("- Symbol: `%s`\n", withDetail(r.Target)))
@@ -82,6 +93,54 @@ func renderMarkdown(r Report) string {
 		}
 	}
 
+	return b.String()
+}
+
+func renderCompact(r Report) string {
+	var b strings.Builder
+	showAbsPath := filepath.IsAbs(r.Input.File)
+	b.WriteString(fmt.Sprintf("TARGET %s %s\n", withDetail(r.Target), shortLocation(r.Target, false, showAbsPath)))
+	if r.Project.Name != "" {
+		b.WriteString(fmt.Sprintf("PROJECT %s ", r.Project.Name))
+	} else {
+		b.WriteString("PROJECT ")
+	}
+	b.WriteString(fmt.Sprintf("root=%s lang=%s backend=%s\n", pathForDisplay(r.Project.Root, showAbsPath), r.Project.Language, r.Project.Backend))
+	b.WriteString(fmt.Sprintf("STATUS mode=%s confidence=%s complete=%t", r.Status.Mode, r.Status.Confidence, r.Status.Complete))
+	if r.Status.Reason != "" {
+		b.WriteString(fmt.Sprintf(" reason=%q", r.Status.Reason))
+	}
+	b.WriteString("\n")
+	if len(r.Upstream) > 0 {
+		b.WriteString("UP ")
+		b.WriteString(compactEdges(r.Upstream, true, showAbsPath))
+		b.WriteString("\n")
+	}
+	if len(r.Downstream) > 0 {
+		b.WriteString("DOWN ")
+		b.WriteString(compactEdges(r.Downstream, false, showAbsPath))
+		b.WriteString("\n")
+	}
+	if len(r.Reads) > 0 {
+		b.WriteString("READS ")
+		b.WriteString(compactAccesses(r.Reads, showAbsPath))
+		b.WriteString("\n")
+	}
+	if len(r.Writes) > 0 {
+		b.WriteString("WRITES ")
+		b.WriteString(compactAccesses(r.Writes, showAbsPath))
+		b.WriteString("\n")
+	}
+	if len(r.Warnings) > 0 {
+		b.WriteString("WARN ")
+		b.WriteString(strings.Join(r.Warnings, "; "))
+		b.WriteString("\n")
+	}
+	if len(r.Limitations) > 0 {
+		b.WriteString("LIMIT ")
+		b.WriteString(strings.Join(r.Limitations, "; "))
+		b.WriteString("\n")
+	}
 	return b.String()
 }
 
@@ -260,6 +319,54 @@ func renderVariableAccesses(b *strings.Builder, accesses []VariableAccess, showA
 			b.WriteString("\n")
 		}
 	}
+}
+
+func compactEdges(edges []Edge, upstream bool, showAbsPath bool) string {
+	seen := map[string]struct{}{}
+	parts := make([]string, 0, len(edges))
+	for _, e := range edges {
+		from := e.From
+		to := e.To
+		if upstream {
+			from = e.From
+			to = e.To
+		}
+		item := fmt.Sprintf("%s -> %s", compactSymbol(from, showAbsPath), compactSymbol(to, showAbsPath))
+		if e.CallSiteFile != "" && e.CallSiteLine > 0 {
+			item += fmt.Sprintf(" @ %s:%d", pathForDisplay(e.CallSiteFile, showAbsPath), e.CallSiteLine)
+		}
+		if e.Cycle {
+			item += " [cycle]"
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		parts = append(parts, item)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func compactSymbol(s Symbol, showAbsPath bool) string {
+	return fmt.Sprintf("%s %s", s.Name, shortLocation(s, false, showAbsPath))
+}
+
+func compactAccesses(accesses []VariableAccess, showAbsPath bool) string {
+	parts := make([]string, 0, len(accesses))
+	seen := map[string]struct{}{}
+	for _, access := range accesses {
+		item := fmt.Sprintf("%s %s:%d", access.Name, pathForDisplay(access.File, showAbsPath), access.Line)
+		if access.Kind != "" {
+			item += fmt.Sprintf(" [%s]", access.Kind)
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		parts = append(parts, item)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ", ")
 }
 
 func compactPath(p string) string {

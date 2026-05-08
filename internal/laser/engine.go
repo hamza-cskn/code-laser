@@ -53,6 +53,12 @@ func Execute(cfg Config) (Report, error) {
 	if cfg.IncludeProjectName {
 		report.Project.Name = filepath.Base(root)
 	}
+	report.Status = ReportStatus{
+		Mode:       "pending",
+		Backend:    backend,
+		Confidence: "unknown",
+		Complete:   false,
+	}
 	report.Stats.Depth = cfg.Depth
 	report.Stats.MaxNodes = cfg.MaxNodes
 	sweepJDTLSWorkspaces(cfg)
@@ -99,6 +105,13 @@ func executeWithSourceFallback(cfg Config, report *Report, loc SourceLocation, r
 		return err
 	}
 	report.Target = target
+	report.Status = ReportStatus{
+		Mode:       "source_fallback",
+		Backend:    report.Project.Backend,
+		Confidence: "low",
+		Complete:   false,
+		Reason:     compactError(cause),
+	}
 	if cfg.ShowAbsPath && !filepath.IsAbs(report.Target.File) {
 		report.Target.File = filepath.ToSlash(filepath.Join(root, filepath.FromSlash(report.Target.File)))
 	}
@@ -186,6 +199,12 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	}
 	target := toSymbol(targetItem, root, cfg.ShowAbsPath)
 	report.Target = target
+	report.Status = ReportStatus{
+		Mode:       "lsp",
+		Backend:    backend,
+		Confidence: "high",
+		Complete:   true,
+	}
 	if cfg.IncludeReads || cfg.IncludeWrites {
 		reads, writes, err := AnalyzeVariables(root, target, lang, cfg.IncludeReads, cfg.IncludeWrites)
 		if err != nil {
@@ -210,6 +229,8 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 		report.Downstream = down
 		if hitMax {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("Output truncated. max nodes reached: %d", cfg.MaxNodes))
+			report.Status.Complete = false
+			report.Status.Reason = fmt.Sprintf("max nodes reached: %d", cfg.MaxNodes)
 		}
 	}
 
@@ -225,6 +246,8 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 		report.Upstream = up
 		if hitMax {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("Output truncated. max nodes reached: %d", cfg.MaxNodes))
+			report.Status.Complete = false
+			report.Status.Reason = fmt.Sprintf("max nodes reached: %d", cfg.MaxNodes)
 		}
 	}
 

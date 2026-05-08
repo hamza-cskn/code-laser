@@ -16,6 +16,7 @@ type Format string
 const (
 	FormatMarkdown Format = "markdown"
 	FormatJSON     Format = "json"
+	FormatCompact  Format = "compact"
 )
 
 type Config struct {
@@ -54,6 +55,14 @@ type ProjectInfo struct {
 	Backend  string `json:"backend"`
 }
 
+type ReportStatus struct {
+	Mode       string `json:"mode"`
+	Backend    string `json:"backend"`
+	Confidence string `json:"confidence"`
+	Complete   bool   `json:"complete"`
+	Reason     string `json:"reason,omitempty"`
+}
+
 type Symbol struct {
 	Name      string `json:"name"`
 	Detail    string `json:"detail,omitempty"`
@@ -89,6 +98,7 @@ type Report struct {
 		Line int    `json:"line"`
 	} `json:"input"`
 	Project     ProjectInfo      `json:"project"`
+	Status      ReportStatus     `json:"status"`
 	Target      Symbol           `json:"target"`
 	Downstream  []Edge           `json:"downstream,omitempty"`
 	Upstream    []Edge           `json:"upstream,omitempty"`

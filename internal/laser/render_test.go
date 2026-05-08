@@ -81,6 +81,24 @@ func TestParseArgsAcceptsSingularReadWriteAliases(t *testing.T) {
 	}
 }
 
+func TestParseArgsAcceptsCompactFormat(t *testing.T) {
+	cfg, err := parseArgs([]string{"/tmp/Example.java:10", "--compact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Format != FormatCompact {
+		t.Fatalf("format = %q, want %q", cfg.Format, FormatCompact)
+	}
+
+	cfg, err = parseArgs([]string{"/tmp/Example.java:10", "--format", "compact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Format != FormatCompact {
+		t.Fatalf("format = %q, want %q", cfg.Format, FormatCompact)
+	}
+}
+
 func TestParseArgsDirectionFlagsAreOptIn(t *testing.T) {
 	cfg, err := parseArgs([]string{"/tmp/Example.java:10"})
 	if err != nil {
@@ -146,5 +164,34 @@ func TestRenderMarkdownAbsPathProjectNameNoLimitations(t *testing.T) {
 	}
 	if strings.Contains(out, "## Limitations") {
 		t.Fatalf("expected limitations omitted:\n%s", out)
+	}
+}
+
+func TestRenderCompactIncludesStatusAndEdges(t *testing.T) {
+	var r Report
+	r.Input.File = "src/App.java"
+	r.Input.Line = 10
+	r.Project.Root = "/repo"
+	r.Project.Language = "java"
+	r.Project.Backend = "jdtls"
+	r.Status = ReportStatus{Mode: "lsp", Backend: "jdtls", Confidence: "high", Complete: true}
+	r.Target = Symbol{Name: "run() : void", File: "src/App.java", StartLine: 10}
+	r.Downstream = []Edge{{
+		From:         r.Target,
+		To:           Symbol{Name: "ping() : void", File: "src/Util.java", StartLine: 4},
+		CallSiteFile: "src/App.java",
+		CallSiteLine: 11,
+	}}
+	r.Reads = []VariableAccess{{Function: "run() : void", Name: "this.value", File: "src/App.java", Line: 10, Kind: "field"}}
+
+	out := renderCompact(r)
+	if !strings.Contains(out, "STATUS mode=lsp confidence=high complete=true") {
+		t.Fatalf("missing status:\n%s", out)
+	}
+	if !strings.Contains(out, "DOWN run() : void App.java:10 -> ping() : void Util.java:4 @ App.java:11") {
+		t.Fatalf("missing downstream edge:\n%s", out)
+	}
+	if !strings.Contains(out, "READS this.value App.java:10 [field]") {
+		t.Fatalf("missing reads:\n%s", out)
 	}
 }

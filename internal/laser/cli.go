@@ -79,6 +79,7 @@ func parseArgs(args []string) (Config, error) {
 		both               bool
 		jsonOut            bool
 		mdOut              bool
+		compactOut         bool
 		includeExternal    bool
 		includeReads       bool
 		includeWrites      bool
@@ -105,9 +106,10 @@ func parseArgs(args []string) (Config, error) {
 	fs.IntVar(&depth, "depth", 2, "recursive depth")
 	fs.IntVar(&maxNodes, "max-nodes", 100, "maximum traversed nodes")
 	fs.StringVar(&outFile, "out", "", "write output to file")
-	fs.StringVar(&format, "format", "markdown", "output format: markdown|json")
+	fs.StringVar(&format, "format", "markdown", "output format: markdown|json|compact")
 	fs.BoolVar(&jsonOut, "json", false, "alias for --format json")
 	fs.BoolVar(&mdOut, "md", false, "alias for --format markdown")
+	fs.BoolVar(&compactOut, "compact", false, "alias for --format compact")
 	fs.BoolVar(&includeExternal, "include-external", false, "include external/stdlib/third-party symbols")
 	fs.BoolVar(&includeReads, "read", false, "alias for --reads")
 	fs.BoolVar(&includeReads, "reads", false, "include variable and field reads in the target function")
@@ -186,14 +188,19 @@ func parseArgs(args []string) (Config, error) {
 	if mdOut {
 		format = "markdown"
 	}
+	if compactOut {
+		format = "compact"
+	}
 
 	switch strings.ToLower(format) {
 	case "markdown", "md":
 		cfg.Format = FormatMarkdown
 	case "json":
 		cfg.Format = FormatJSON
+	case "compact":
+		cfg.Format = FormatCompact
 	default:
-		return cfg, fmt.Errorf("Error: unsupported format %q (supported: markdown, json)", format)
+		return cfg, fmt.Errorf("Error: unsupported format %q (supported: markdown, json, compact)", format)
 	}
 
 	return cfg, nil
@@ -230,9 +237,10 @@ Variable analysis:
   --variables           Include both reads and writes.
 
 Output:
-  --format markdown     Output format: markdown or json. Default: markdown.
+  --format markdown     Output format: markdown, json, or compact. Default: markdown.
   --md                  Alias for --format markdown.
   --json                Alias for --format json.
+  --compact             Compact output for LLM context.
   --out <file>          Write output to a file.
   --project-name        Include the detected project name in the report.
   --show-abs-path       Show full absolute paths for files.
