@@ -1,0 +1,224 @@
+package laser
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+func Render(r Report, format Format) (string, error) {
+	switch format {
+	case FormatJSON:
+		b, err := json.MarshalIndent(r, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	case FormatMarkdown:
+		return renderMarkdown(r), nil
+	default:
+		return "", fmt.Errorf("unsupported output format: %s", format)
+	}
+}
+
+func renderMarkdown(r Report) string {
+	var b strings.Builder
+	b.WriteString("# Code Laser Report\n\n")
+	b.WriteString("## Input\n\n")
+	b.WriteString(fmt.Sprintf("- File: `%s`\n", shortPath(r.Input.File)))
+	b.WriteString(fmt.Sprintf("- Line: `%d`\n\n", r.Input.Line))
+
+	b.WriteString("## Project\n\n")
+	b.WriteString(fmt.Sprintf("- Root: `%s`\n", compactPath(r.Project.Root)))
+	b.WriteString(fmt.Sprintf("- Language: `%s`\n", r.Project.Language))
+	b.WriteString(fmt.Sprintf("- Backend: `%s`\n\n", r.Project.Backend))
+
+	b.WriteString("## Target\n\n")
+	b.WriteString(fmt.Sprintf("- Symbol: `%s`\n", withDetail(r.Target)))
+	b.WriteString(fmt.Sprintf("- Location: `%s`\n\n", shortLocation(r.Target, true)))
+
+	if len(r.Upstream) > 0 {
+		b.WriteString("## Upstream Callers\n\n")
+		renderEdgeTree(&b, r.Target, r.Upstream, true)
+		b.WriteString("\n")
+	}
+
+	if len(r.Downstream) > 0 {
+		b.WriteString("## Downstream Calls\n\n")
+		renderEdgeTree(&b, r.Target, r.Downstream, false)
+		b.WriteString("\n")
+	}
+
+	if len(r.Warnings) > 0 {
+		b.WriteString("## Warnings\n\n")
+		for _, w := range r.Warnings {
+			b.WriteString(fmt.Sprintf("- %s\n", w))
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Limitations\n\n")
+	for _, l := range r.Limitations {
+		b.WriteString(fmt.Sprintf("- %s\n", l))
+	}
+
+	return b.String()
+}
+
+func withDetail(s Symbol) string {
+	if s.Detail == "" {
+		return s.Name
+	}
+	return s.Name + " " + s.Detail
+}
+
+func renderEdgeTree(b *strings.Builder, root Symbol, edges []Edge, upstream bool) {
+	adj := buildAdjacency(edges, upstream)
+	seen := map[string]struct{}{}
+	renderTreeNode(b, root, adj, 0, nil, seen)
+}
+
+func renderTreeNode(b *strings.Builder, sym Symbol, adj map[string][]treeEdge, depth int, incoming *Edge, seen map[string]struct{}) {
+	indent := strings.Repeat("  ", depth)
+	prefix := "-"
+	if depth > 0 {
+		prefix = "-"
+	}
+
+	b.WriteString(indent)
+	b.WriteString(prefix)
+	b.WriteString(" `")
+	b.WriteString(shortSymbol(sym))
+	b.WriteString("`")
+	if incoming != nil && incoming.CallSiteFile != "" && incoming.CallSiteLine > 0 {
+		b.WriteString(fmt.Sprintf(" (call site: `%s:%d`)", shortPath(incoming.CallSiteFile), incoming.CallSiteLine))
+	}
+	if incoming != nil && incoming.Cycle {
+		b.WriteString(" [cycle detected]")
+	}
+	b.WriteString("\n")
+
+	if incoming != nil && incoming.Cycle {
+		return
+	}
+
+	key := symbolRenderKey(sym)
+	if _, ok := seen[key]; ok {
+		if depth > 0 {
+			return
+		}
+	}
+	nextSeen := cloneStringSet(seen)
+	nextSeen[key] = struct{}{}
+
+	for _, child := range adj[key] {
+		if _, ok := nextSeen[symbolRenderKey(child.Symbol)]; ok {
+			cycleEdge := child.Edge
+			cycleEdge.Cycle = true
+			renderTreeNode(b, child.Symbol, adj, depth+1, &cycleEdge, nextSeen)
+			continue
+		}
+		edge := child.Edge
+		renderTreeNode(b, child.Symbol, adj, depth+1, &edge, nextSeen)
+	}
+}
+
+type treeEdge struct {
+	Symbol Symbol
+	Edge   Edge
+}
+
+func buildAdjacency(edges []Edge, upstream bool) map[string][]treeEdge {
+	adj := map[string][]treeEdge{}
+	seen := map[string]struct{}{}
+	for _, e := range edges {
+		parent := e.From
+		child := e.To
+		if upstream {
+			parent = e.To
+			child = e.From
+		}
+		key := edgeRenderKey(parent, child, e)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		parentKey := symbolRenderKey(parent)
+		adj[parentKey] = append(adj[parentKey], treeEdge{Symbol: child, Edge: e})
+	}
+	for k := range adj {
+		sort.SliceStable(adj[k], func(i, j int) bool {
+			a := adj[k][i].Edge
+			b := adj[k][j].Edge
+			if a.CallSiteLine != b.CallSiteLine {
+				return a.CallSiteLine < b.CallSiteLine
+			}
+			ai := shortSymbol(adj[k][i].Symbol)
+			aj := shortSymbol(adj[k][j].Symbol)
+			return ai < aj
+		})
+	}
+	return adj
+}
+
+func shortSymbol(s Symbol) string {
+	return strings.TrimSpace(fmt.Sprintf("%s %s", s.Name, shortLocation(s, false)))
+}
+
+func shortLocation(s Symbol, includeEnd bool) string {
+	if includeEnd && s.EndLine > 0 && s.EndLine != s.StartLine {
+		return fmt.Sprintf("%s:%d-%d", shortPath(s.File), s.StartLine, s.EndLine)
+	}
+	return fmt.Sprintf("%s:%d", shortPath(s.File), s.StartLine)
+}
+
+func shortPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	base := filepath.Base(p)
+	if base == "." || base == "/" {
+		return p
+	}
+	return base
+}
+
+func symbolRenderKey(s Symbol) string {
+	return fmt.Sprintf("%s|%s|%d", s.Name, s.File, s.StartLine)
+}
+
+func edgeRenderKey(from, to Symbol, e Edge) string {
+	return fmt.Sprintf("%s->%s|%s:%d", symbolRenderKey(from), symbolRenderKey(to), e.CallSiteFile, e.CallSiteLine)
+}
+
+func cloneStringSet(in map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(in))
+	for k := range in {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+func compactPath(p string) string {
+	const max = 56
+	p = strings.ReplaceAll(p, "\\", "/")
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	if strings.HasPrefix(p, "/") {
+		if len(parts) >= 4 {
+			return ".../" + strings.Join(parts[len(parts)-4:], "/")
+		}
+		if len(parts) >= 2 {
+			return ".../" + strings.Join(parts[len(parts)-2:], "/")
+		}
+	}
+	if len(p) <= max {
+		return p
+	}
+	if len(parts) >= 4 {
+		return ".../" + strings.Join(parts[len(parts)-4:], "/")
+	}
+	if len(parts) >= 2 {
+		return ".../" + strings.Join(parts[len(parts)-2:], "/")
+	}
+	return "..." + p[len(p)-max+3:]
+}

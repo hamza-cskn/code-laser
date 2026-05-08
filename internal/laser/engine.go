@@ -1,0 +1,476 @@
+package laser
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+)
+
+func Execute(cfg Config) (Report, error) {
+	var report Report
+	report.Tool = "code-laser"
+	report.Version = version
+	report.GeneratedAt = time.Now().UTC()
+	report.Limitations = []string{
+		"dynamic calls may be incomplete",
+		"interface dispatch may be incomplete",
+		"reflection is not analyzed",
+		"runtime config is not evaluated",
+	}
+
+	loc, err := ParseInput(cfg.Input)
+	if err != nil {
+		return report, err
+	}
+	root, err := DetectProjectRoot(loc.AbsFile)
+	if err != nil {
+		return report, err
+	}
+	lang, backend, err := DetectLanguage(loc.AbsFile)
+	if err != nil {
+		return report, err
+	}
+
+	rel, _ := filepath.Rel(root, loc.AbsFile)
+	loc.RelFile = filepath.ToSlash(rel)
+
+	report.Input.File = loc.RelFile
+	report.Input.Line = loc.Line1
+	report.Project = ProjectInfo{Root: root, Language: lang, Backend: backend}
+	report.Stats.Depth = cfg.Depth
+	report.Stats.MaxNodes = cfg.MaxNodes
+
+	ctx, cancel := withTimeout(context.Background())
+	defer cancel()
+
+	lsp, err := newLSPClient(ctx, backend, root)
+	if err != nil {
+		return report, err
+	}
+	defer lsp.close()
+
+	uri := pathToURI(loc.AbsFile)
+	items, err := prepareCallHierarchyWithFallback(lsp, uri, loc.AbsFile, loc.Line1, root, !cfg.IncludeExternal)
+	if err != nil {
+		return report, err
+	}
+	if len(items) == 0 {
+		return report, fmt.Errorf("No call hierarchy available at %s:%d.\n\nPossible reasons:\n  - line is not inside a function/method\n  - language server does not support call hierarchy\n  - project failed to load\n  - file has syntax errors", loc.RelFile, loc.Line1)
+	}
+
+	targetItem := pickBestItem(items, loc.Line1-1)
+	if !cfg.IncludeExternal && !isInternalURI(targetItem.URI, root) {
+		if local, ok := pickLocalItem(items, loc.Line1-1, root); ok {
+			targetItem = local
+		} else {
+			if localFromIncoming, ok := resolveLocalIncomingAnchor(lsp, targetItem, root); ok {
+				targetItem = localFromIncoming
+			} else if localFromEnclosing, ok := resolveLocalEnclosingItem(lsp, uri, loc.Line1-1, root); ok {
+				targetItem = localFromEnclosing
+			}
+		}
+	}
+	target := toSymbol(targetItem, root)
+	report.Target = target
+
+	visitedCount := map[string]struct{}{}
+
+	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionDownstream {
+		down, hitMax, err := walkDownstream(ctx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal)
+		if err != nil {
+			return report, fmt.Errorf("Error: failed to resolve downstream calls: %v", err)
+		}
+		report.Downstream = down
+		if hitMax {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Output truncated. max nodes reached: %d", cfg.MaxNodes))
+		}
+	}
+
+	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionUpstream {
+		up, hitMax, err := walkUpstream(ctx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal)
+		if err != nil {
+			return report, fmt.Errorf("Error: failed to resolve upstream callers: %v", err)
+		}
+		report.Upstream = up
+		if hitMax {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Output truncated. max nodes reached: %d", cfg.MaxNodes))
+		}
+	}
+
+	report.Stats.NodesVisited = len(visitedCount)
+	return report, nil
+}
+
+func prepareCallHierarchyWithFallback(c *lspClient, uri, absFile string, line1 int, root string, preferInternal bool) ([]lspCallHierarchyItem, error) {
+	line0 := line1 - 1
+	candidates := candidateCharacters(absFile, line1)
+	if len(candidates) == 0 {
+		candidates = []int{0}
+	}
+
+	var lastErr error
+	var externalFallback []lspCallHierarchyItem
+	for _, char0 := range candidates {
+		items, err := c.prepareCallHierarchy(uri, line0, char0)
+		if err == nil && len(items) > 0 {
+			if !preferInternal {
+				return items, nil
+			}
+			if _, ok := pickLocalItem(items, line0, root); ok {
+				return items, nil
+			}
+			if len(externalFallback) == 0 {
+				externalFallback = items
+			}
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+
+	// Fallback: locate enclosing function-like symbol and query at its selection point.
+	dsyms, err := c.documentSymbols(uri)
+	if err == nil && len(dsyms) > 0 {
+		if sym, ok := findEnclosingDocumentSymbol(dsyms, line0); ok {
+			items, pErr := c.prepareCallHierarchy(uri, sym.SelectionRange.Start.Line, sym.SelectionRange.Start.Character)
+			if pErr == nil && len(items) > 0 {
+				if !preferInternal {
+					return items, nil
+				}
+				if _, ok := pickLocalItem(items, line0, root); ok {
+					return items, nil
+				}
+				if len(externalFallback) == 0 {
+					externalFallback = items
+				}
+			}
+			if pErr != nil {
+				lastErr = pErr
+			}
+		}
+	} else if err != nil {
+		lastErr = err
+	}
+
+	if len(externalFallback) > 0 {
+		return externalFallback, nil
+	}
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("Error: call hierarchy query failed: %v", lastErr)
+	}
+	return nil, nil
+}
+
+func candidateCharacters(path string, line1 int) []int {
+	f, err := os.Open(path)
+	if err != nil {
+		return []int{0}
+	}
+	defer f.Close()
+
+	s := bufio.NewScanner(f)
+	cur := 0
+	text := ""
+	for s.Scan() {
+		cur++
+		if cur == line1 {
+			text = s.Text()
+			break
+		}
+	}
+	if text == "" {
+		return []int{0}
+	}
+
+	seen := map[int]struct{}{}
+	add := func(v int, out *[]int) {
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		*out = append(*out, v)
+	}
+
+	out := make([]int, 0, 8)
+	add(0, &out)
+
+	for i, r := range text {
+		if !unicode.IsSpace(r) {
+			add(i, &out)
+			break
+		}
+	}
+	for i, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			add(i, &out)
+		}
+	}
+	return out
+}
+
+func findEnclosingDocumentSymbol(syms []lspDocumentSymbol, line0 int) (lspDocumentSymbol, bool) {
+	var best lspDocumentSymbol
+	found := false
+	bestSpan := int(^uint(0) >> 1)
+
+	var walk func(items []lspDocumentSymbol)
+	walk = func(items []lspDocumentSymbol) {
+		for _, s := range items {
+			if s.Range.Start.Line <= line0 && s.Range.End.Line >= line0 {
+				span := s.Range.End.Line - s.Range.Start.Line
+				if span < bestSpan {
+					best = s
+					bestSpan = span
+					found = true
+				}
+				if len(s.Children) > 0 {
+					walk(s.Children)
+				}
+			}
+		}
+	}
+	walk(syms)
+	return best, found
+}
+
+func pickBestItem(items []lspCallHierarchyItem, targetLine0 int) lspCallHierarchyItem {
+	for _, it := range items {
+		if it.Range.Start.Line <= targetLine0 && it.Range.End.Line >= targetLine0 {
+			return it
+		}
+	}
+	return items[0]
+}
+
+func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool) ([]Edge, bool, error) {
+	var out []Edge
+	hitMax := false
+
+	var dfs func(item lspCallHierarchyItem, d int, path map[string]struct{}) error
+	dfs = func(item lspCallHierarchyItem, d int, path map[string]struct{}) error {
+		if d >= depth || len(globalVisited) >= maxNodes {
+			if len(globalVisited) >= maxNodes {
+				hitMax = true
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		calls, err := c.outgoing(item)
+		if err != nil {
+			return err
+		}
+		sort.Slice(calls, func(i, j int) bool { return edgeSortKeyOut(calls[i]) < edgeSortKeyOut(calls[j]) })
+
+		for _, call := range calls {
+			if !includeExternal && !isInternalURI(call.To.URI, root) {
+				continue
+			}
+			toKey := symbolKey(call.To)
+			from := toSymbol(item, root)
+			to := toSymbol(call.To, root)
+			edge := Edge{From: from, To: to, Confidence: "high"}
+			if len(call.FromRanges) > 0 {
+				edge.CallSiteFile = from.File
+				edge.CallSiteLine = call.FromRanges[0].Start.Line + 1
+			}
+			if _, ok := path[toKey]; ok {
+				edge.Cycle = true
+				out = append(out, edge)
+				continue
+			}
+			out = append(out, edge)
+
+			if len(globalVisited) >= maxNodes {
+				hitMax = true
+				continue
+			}
+			globalVisited[toKey] = struct{}{}
+			nextPath := cloneSet(path)
+			nextPath[toKey] = struct{}{}
+			if err := dfs(call.To, d+1, nextPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	startKey := symbolKey(start)
+	globalVisited[startKey] = struct{}{}
+	err := dfs(start, 0, map[string]struct{}{startKey: {}})
+	return out, hitMax, err
+}
+
+func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool) ([]Edge, bool, error) {
+	var out []Edge
+	hitMax := false
+
+	var dfs func(item lspCallHierarchyItem, d int, path map[string]struct{}) error
+	dfs = func(item lspCallHierarchyItem, d int, path map[string]struct{}) error {
+		if d >= depth || len(globalVisited) >= maxNodes {
+			if len(globalVisited) >= maxNodes {
+				hitMax = true
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		calls, err := c.incoming(item)
+		if err != nil {
+			return err
+		}
+		sort.Slice(calls, func(i, j int) bool { return edgeSortKeyIn(calls[i]) < edgeSortKeyIn(calls[j]) })
+
+		for _, call := range calls {
+			if !includeExternal && !isInternalURI(call.From.URI, root) {
+				continue
+			}
+			fromKey := symbolKey(call.From)
+			from := toSymbol(call.From, root)
+			to := toSymbol(item, root)
+			edge := Edge{From: from, To: to, Confidence: "high"}
+			if len(call.FromRanges) > 0 {
+				edge.CallSiteFile = from.File
+				edge.CallSiteLine = call.FromRanges[0].Start.Line + 1
+			}
+			if _, ok := path[fromKey]; ok {
+				edge.Cycle = true
+				out = append(out, edge)
+				continue
+			}
+			out = append(out, edge)
+
+			if len(globalVisited) >= maxNodes {
+				hitMax = true
+				continue
+			}
+			globalVisited[fromKey] = struct{}{}
+			nextPath := cloneSet(path)
+			nextPath[fromKey] = struct{}{}
+			if err := dfs(call.From, d+1, nextPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	startKey := symbolKey(start)
+	globalVisited[startKey] = struct{}{}
+	err := dfs(start, 0, map[string]struct{}{startKey: {}})
+	return out, hitMax, err
+}
+
+func toSymbol(item lspCallHierarchyItem, root string) Symbol {
+	p := uriToPath(item.URI)
+	rel, err := filepath.Rel(root, p)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		rel = p
+	}
+	rel = filepath.ToSlash(rel)
+	return Symbol{
+		Name:      item.Name,
+		Detail:    strings.TrimSpace(item.Detail),
+		File:      rel,
+		StartLine: item.Range.Start.Line + 1,
+		EndLine:   item.Range.End.Line + 1,
+	}
+}
+
+func symbolKey(item lspCallHierarchyItem) string {
+	return fmt.Sprintf("%s|%s|%d:%d-%d:%d", item.Name, item.URI, item.SelectionRange.Start.Line, item.SelectionRange.Start.Character, item.SelectionRange.End.Line, item.SelectionRange.End.Character)
+}
+
+func cloneSet(in map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func edgeSortKeyOut(c lspOutgoingCall) string {
+	line := 999999
+	if len(c.FromRanges) > 0 {
+		line = c.FromRanges[0].Start.Line
+	}
+	return fmt.Sprintf("%06d|%s|%s", line, c.To.URI, c.To.Name)
+}
+
+func edgeSortKeyIn(c lspIncomingCall) string {
+	line := 999999
+	if len(c.FromRanges) > 0 {
+		line = c.FromRanges[0].Start.Line
+	}
+	return fmt.Sprintf("%06d|%s|%s", line, c.From.URI, c.From.Name)
+}
+
+func pickLocalItem(items []lspCallHierarchyItem, targetLine0 int, root string) (lspCallHierarchyItem, bool) {
+	for _, it := range items {
+		if !isInternalURI(it.URI, root) {
+			continue
+		}
+		if it.Range.Start.Line <= targetLine0 && it.Range.End.Line >= targetLine0 {
+			return it, true
+		}
+	}
+	for _, it := range items {
+		if isInternalURI(it.URI, root) {
+			return it, true
+		}
+	}
+	return lspCallHierarchyItem{}, false
+}
+
+func resolveLocalEnclosingItem(c *lspClient, uri string, line0 int, root string) (lspCallHierarchyItem, bool) {
+	dsyms, err := c.documentSymbols(uri)
+	if err != nil || len(dsyms) == 0 {
+		return lspCallHierarchyItem{}, false
+	}
+	sym, ok := findEnclosingDocumentSymbol(dsyms, line0)
+	if !ok {
+		return lspCallHierarchyItem{}, false
+	}
+	items, err := c.prepareCallHierarchy(uri, sym.SelectionRange.Start.Line, sym.SelectionRange.Start.Character)
+	if err != nil || len(items) == 0 {
+		return lspCallHierarchyItem{}, false
+	}
+	return pickLocalItem(items, line0, root)
+}
+
+func resolveLocalIncomingAnchor(c *lspClient, item lspCallHierarchyItem, root string) (lspCallHierarchyItem, bool) {
+	calls, err := c.incoming(item)
+	if err != nil || len(calls) == 0 {
+		return lspCallHierarchyItem{}, false
+	}
+	sort.Slice(calls, func(i, j int) bool { return edgeSortKeyIn(calls[i]) < edgeSortKeyIn(calls[j]) })
+	for _, call := range calls {
+		if isInternalURI(call.From.URI, root) {
+			return call.From, true
+		}
+	}
+	return lspCallHierarchyItem{}, false
+}
+
+func isInternalURI(uri, root string) bool {
+	p := uriToPath(uri)
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	return rel != "." && !strings.HasPrefix(rel, "../") && rel != ".."
+}
