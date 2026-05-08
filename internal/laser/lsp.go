@@ -30,6 +30,7 @@ type lspClient struct {
 
 	id      int64
 	writeMu sync.Mutex
+	pendingMu sync.Mutex
 	pending map[int64]chan responseEnvelope
 
 	notifications chan json.RawMessage
@@ -45,6 +46,32 @@ type lspClient struct {
 type responseEnvelope struct {
 	result json.RawMessage
 	err    error
+}
+
+type lspExecError struct {
+	baseErr error
+	stderr  string
+	debug   bool
+}
+
+func (e *lspExecError) Error() string {
+	if e == nil || e.baseErr == nil {
+		return "unknown lsp error"
+	}
+	if strings.TrimSpace(e.stderr) == "" {
+		return e.baseErr.Error()
+	}
+	if e.debug {
+		return fmt.Sprintf("%v\n\nLanguage server stderr:\n  %s", e.baseErr, strings.ReplaceAll(strings.TrimSpace(e.stderr), "\n", "\n  "))
+	}
+	return fmt.Sprintf("%v\n\nLanguage server stderr:\n  %s", e.baseErr, compactMultiline(e.stderr))
+}
+
+func (e *lspExecError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.baseErr
 }
 
 type safeBuffer struct {
@@ -223,7 +250,11 @@ func backendArgs(backend, root string, cfg Config) ([]string, *os.File, error) {
 		if err := os.MkdirAll(dataDir, 0o755); err != nil {
 			return nil, nil, fmt.Errorf("Error: failed to create jdtls workspace directory: %v", err)
 		}
-		lockFile, locked, err := lockWorkspace(dataDir, cfg.LockWait)
+		wait := cfg.LockWait
+		if i > 0 {
+			wait = 0
+		}
+		lockFile, locked, err := lockWorkspace(dataDir, wait)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -540,12 +571,16 @@ func (c *lspClient) nextID() int64 {
 func (c *lspClient) request(ctx context.Context, method string, params interface{}) (json.RawMessage, error) {
 	id := c.nextID()
 	ch := make(chan responseEnvelope, 1)
+	c.pendingMu.Lock()
+	c.pending[id] = ch
+	c.pendingMu.Unlock()
 
 	c.writeMu.Lock()
-	c.pending[id] = ch
 	req := map[string]interface{}{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 	if err := c.writeLocked(req); err != nil {
+		c.pendingMu.Lock()
 		delete(c.pending, id)
+		c.pendingMu.Unlock()
 		c.writeMu.Unlock()
 		return nil, c.withServerError(err)
 	}
@@ -558,9 +593,9 @@ func (c *lspClient) request(ctx context.Context, method string, params interface
 		}
 		return env.result, nil
 	case <-ctx.Done():
-		c.writeMu.Lock()
+		c.pendingMu.Lock()
 		delete(c.pending, id)
-		c.writeMu.Unlock()
+		c.pendingMu.Unlock()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, context.DeadlineExceeded
 		}
@@ -581,10 +616,11 @@ func (c *lspClient) withServerError(err error) error {
 	if stderrText == "" {
 		return err
 	}
-	if c.cfg.Debug {
-		return fmt.Errorf("%v\n\nLanguage server stderr:\n  %s", err, strings.ReplaceAll(stderrText, "\n", "\n  "))
+	return &lspExecError{
+		baseErr: err,
+		stderr:  stderrText,
+		debug:   c.cfg.Debug,
 	}
-	return fmt.Errorf("%v\n\nLanguage server stderr:\n  %s", err, compactMultiline(stderrText))
 }
 
 func (c *lspClient) notify(method string, params interface{}) error {
@@ -637,10 +673,10 @@ func (c *lspClient) readLoop() {
 		if err := json.Unmarshal(frame["id"], &respID); err != nil {
 			continue
 		}
-		c.writeMu.Lock()
+		c.pendingMu.Lock()
 		ch := c.pending[respID]
 		delete(c.pending, respID)
-		c.writeMu.Unlock()
+		c.pendingMu.Unlock()
 		if ch == nil {
 			continue
 		}
@@ -653,8 +689,8 @@ func (c *lspClient) readLoop() {
 }
 
 func (c *lspClient) failPending(err error) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
 	for id, ch := range c.pending {
 		ch <- responseEnvelope{err: err}
 		close(ch)
@@ -718,4 +754,25 @@ func uriToPath(uri string) string {
 		return filepath.FromSlash(p)
 	}
 	return uri
+}
+
+func stderrTailFromError(err error, maxLines int) string {
+	var lspErr *lspExecError
+	if !errors.As(err, &lspErr) || lspErr == nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(lspErr.stderr), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	if maxLines <= 0 {
+		maxLines = 1
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	return strings.Join(lines, "\n")
 }

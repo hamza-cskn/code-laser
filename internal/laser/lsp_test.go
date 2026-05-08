@@ -61,3 +61,14 @@ func TestIsTransientLSPExitSentinels(t *testing.T) {
 		t.Fatalf("broken pipe should be transient")
 	}
 }
+
+func TestStderrTailFromError(t *testing.T) {
+	err := &lspExecError{
+		baseErr: errors.New("boom"),
+		stderr:  "l1\nl2\nl3\nl4",
+	}
+	tail := stderrTailFromError(err, 2)
+	if tail != "l3\nl4" {
+		t.Fatalf("unexpected tail: %q", tail)
+	}
+}

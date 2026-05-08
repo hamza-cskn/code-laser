@@ -91,6 +91,9 @@ func executeWithSourceFallback(cfg Config, report *Report, loc SourceLocation, r
 	report.Warnings = append(report.Warnings, "Showing source-only target and variable analysis.")
 	if strings.Contains(strings.ToLower(report.Project.Backend), "jdtls") {
 		report.Limitations = append(report.Limitations, "jdtls call hierarchy unavailable in this run; using source fallback")
+		if tail := stderrTailFromError(cause, 20); tail != "" {
+			report.Limitations = append(report.Limitations, fmt.Sprintf("jdtls stderr (last 20 lines): %s", strings.ReplaceAll(tail, "\n", " | ")))
+		}
 	}
 	if cfg.IncludeReads || cfg.IncludeWrites {
 		reads, writes, err := AnalyzeVariables(root, target, lang, cfg.IncludeReads, cfg.IncludeWrites)
