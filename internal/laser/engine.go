@@ -58,7 +58,10 @@ func Execute(cfg Config) (Report, error) {
 		}
 		if err := executeWithLSP(cfg, &report, loc, root, lang, backend); err != nil {
 			lastErr = err
-			if backend == "jdtls" && isTransientLSPExit(err) && attempt < attempts {
+			if backend == "jdtls" && isTransientLSPExit(err) {
+				if attempt == attempts {
+					break
+				}
 				continue
 			}
 			return report, err

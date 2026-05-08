@@ -1,6 +1,7 @@
 package laser
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,5 +35,14 @@ func TestFindEnclosingJavaMethod(t *testing.T) {
 	}
 	if sym.StartLine != 4 || sym.EndLine != 10 {
 		t.Fatalf("range = %d-%d", sym.StartLine, sym.EndLine)
+	}
+}
+
+func TestTransientLSPExitDetection(t *testing.T) {
+	if !isTransientLSPExit(errors.New("Error: call hierarchy query failed: write |1: broken pipe")) {
+		t.Fatal("expected broken pipe to be transient")
+	}
+	if !isTransientLSPExit(errors.New("failed to initialize language server: EOF")) {
+		t.Fatal("expected EOF to be transient")
 	}
 }
