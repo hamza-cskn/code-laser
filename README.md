@@ -2,16 +2,77 @@
 
 `code-laser` provides a compact call/dependency slice for a precise source line.
 
-## MVP (v0.1)
 
-- Go support via `gopls`
-- Java support via `jdtls` (basic LSP call hierarchy path)
-- `file:line` input
-- Enclosing symbol detection
-- Upstream callers and downstream calls
-- Recursive depth with cycle protection
-- Node cap truncation (`--max-nodes`)
-- Markdown and JSON output
+
+```md
+# Code Laser Report
+
+## Input
+
+- File: `Finalizers.java`
+- Line: `16`
+
+## Project
+
+- Root: `.../Users/hamza/project-zombie/arena-core`
+- Language: `java`
+- Backend: `jdtls`
+
+## Status
+
+- Mode: `lsp`
+- Confidence: `high`
+- Complete: `true`
+
+## Target
+
+- Symbol: `defer(Runnable) : void mc.obliviate.arenacore.scope.Finalizers`
+- Location: `Finalizers.java:15-23`
+
+## Upstream Callers
+
+- `defer(Runnable) : void Finalizers.java:15`
+  - `defer(Runnable) : void LifecycleScope.java:61` (call site: `LifecycleScope.java:62`)
+    - `testDeferRunsOnClose() : void LifecycleScopeTest.java:129` (call site: `LifecycleScopeTest.java:132`)
+    - `testCloseIsIdempotent() : void LifecycleScopeTest.java:139` (call site: `LifecycleScopeTest.java:142`)
+    - `testMultipleListenersAndDefersAllCleanedOnClose() : void LifecycleScopeTest.java:186` (call site: `LifecycleScopeTest.java:195`)
+    - `testMultipleDefersAllRunOnClose() : void LifecycleScopeTest.java:269` (call site: `LifecycleScopeTest.java:274`)
+    - `testDeferExecutionOrderIsLifo() : void LifecycleScopeTest.java:295` (call site: `LifecycleScopeTest.java:301`)
+    - `testDeferWithExceptionDoesNotStopOtherDefers() : void LifecycleScopeTest.java:315` (call site: `LifecycleScopeTest.java:321`)
+    - `testMixedOperationsOnSameScope() : void LifecycleScopeTest.java:495` (call site: `LifecycleScopeTest.java:509`)
+    - `testManyDefers() : void LifecycleScopeTest.java:591` (call site: `LifecycleScopeTest.java:596`)
+    - `testAutoCloseWithException() : void LifecycleScopeTest.java:619` (call site: `LifecycleScopeTest.java:623`)
+  - `onUnsubscribe(Runnable) : void EventBus.java:163` (call site: `EventBus.java:164`)
+    - `attach(Subscription) : Subscription LifecycleScope.java:43` (call site: `LifecycleScope.java:48`)
+    - `Subscription(EventListener<?>, Runnable) EventBus.java:154` (call site: `EventBus.java:156`)
+
+## Downstream Calls
+
+- `defer(Runnable) : void Finalizers.java:15`
+  - `isFinalized() : boolean Finalizers.java:11` (call site: `Finalizers.java:22`)
+
+## Reads
+
+- `defer(Runnable) : void`
+  - `runnable` `Finalizers.java:16` [local_or_parameter]
+  - `this.finalized` `Finalizers.java:17` [field]
+  - `runnable` `Finalizers.java:18` [local_or_parameter]
+  - `runnable` `Finalizers.java:20` [local_or_parameter]
+  - `this.finalizers` `Finalizers.java:20` [field]
+
+## Limitations
+
+- dynamic calls may be incomplete
+- interface dispatch may be incomplete
+- reflection is not analyzed
+- runtime config is not evaluated
+```
+
+
+
+
+
+
 
 ## Usage
 
