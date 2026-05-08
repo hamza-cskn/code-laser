@@ -22,11 +22,12 @@ import (
 )
 
 type lspClient struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
-	stderr *safeBuffer
-	cfg    Config
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	stdout        *bufio.Reader
+	stderr        *safeBuffer
+	cfg           Config
+	cancelProcess context.CancelFunc
 
 	id        int64
 	writeMu   sync.Mutex
@@ -170,9 +171,11 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, path, args...)
+	processCtx, cancelProcess := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(processCtx, path, args...)
 	cmd.Dir = root
 	if env, envErr := backendEnv(backend, root); envErr != nil {
+		cancelProcess()
 		if lockFile != nil {
 			_ = unlockWorkspace(lockFile)
 		}
@@ -183,6 +186,7 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cancelProcess()
 		if lockFile != nil {
 			_ = unlockWorkspace(lockFile)
 		}
@@ -190,6 +194,7 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cancelProcess()
 		if lockFile != nil {
 			_ = unlockWorkspace(lockFile)
 		}
@@ -199,6 +204,7 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 	stderr := &safeBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
+		cancelProcess()
 		if lockFile != nil {
 			_ = unlockWorkspace(lockFile)
 		}
@@ -221,6 +227,7 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 		stdout:        bufio.NewReader(stdout),
 		stderr:        stderr,
 		cfg:           cfg,
+		cancelProcess: cancelProcess,
 		pending:       map[int64]chan responseEnvelope{},
 		notifications: make(chan json.RawMessage, 256),
 		done:          make(chan struct{}),
@@ -403,6 +410,9 @@ func (c *lspClient) close() error {
 		_, _ = c.request(shutdownCtx, "shutdown", map[string]interface{}{})
 		_ = c.notify("exit", map[string]interface{}{})
 		_ = c.stdin.Close()
+		if c.cancelProcess != nil {
+			c.cancelProcess()
+		}
 		retErr = c.cmd.Wait()
 		<-c.done
 		if c.lockFile != nil {
