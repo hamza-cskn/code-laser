@@ -3,7 +3,9 @@
 `code-laser` provides a compact call/dependency slice for a precise source line.
 
 
+## Example output
 
+`code-laser $REPO_PATH/Finalizers.java:16 --upstream --downstream --read`
 ```md
 # Code Laser Report
 
