@@ -87,7 +87,9 @@ func parseArgs(args []string) (Config, error) {
 	fs.BoolVar(&jsonOut, "json", false, "alias for --format json")
 	fs.BoolVar(&mdOut, "md", false, "alias for --format markdown")
 	fs.BoolVar(&includeExternal, "include-external", false, "include external/stdlib/third-party symbols")
+	fs.BoolVar(&includeReads, "read", false, "alias for --reads")
 	fs.BoolVar(&includeReads, "reads", false, "include variable and field reads in the target function")
+	fs.BoolVar(&includeWrites, "write", false, "alias for --writes")
 	fs.BoolVar(&includeWrites, "writes", false, "include variable and field writes in the target function")
 	fs.BoolVar(&includeVariables, "variables", false, "include both reads and writes in the target function")
 

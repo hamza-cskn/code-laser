@@ -66,3 +66,13 @@ func TestNormalizeArgsAllowsFlagsAfterInput(t *testing.T) {
 		t.Fatalf("flags = %q, want %q", got, want)
 	}
 }
+
+func TestParseArgsAcceptsSingularReadWriteAliases(t *testing.T) {
+	cfg, err := parseArgs([]string{"/tmp/Example.java:10", "--read", "--write", "--variables"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IncludeReads || !cfg.IncludeWrites {
+		t.Fatalf("expected read/write analysis enabled: %#v", cfg)
+	}
+}

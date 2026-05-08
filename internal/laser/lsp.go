@@ -21,8 +21,26 @@ type lspClient struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
+	stderr *safeBuffer
 	mu     sync.Mutex
 	id     int64
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
 }
 
 type lspPosition struct {
@@ -81,8 +99,17 @@ func newLSPClient(ctx context.Context, backend, root string) (*lspClient, error)
 		return nil, fmt.Errorf("Error: required language server not found: %s", backend)
 	}
 
-	cmd := exec.CommandContext(ctx, path)
+	args, err := backendArgs(backend, root)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = root
+	if env, err := backendEnv(backend, root); err != nil {
+		return nil, err
+	} else if len(env) > 0 {
+		cmd.Env = env
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -92,19 +119,79 @@ func newLSPClient(ctx context.Context, backend, root string) (*lspClient, error)
 	if err != nil {
 		return nil, fmt.Errorf("Error: failed to start %s.\n\nReason:\n  %v", backend, err)
 	}
-	stderr, _ := cmd.StderrPipe()
-	_ = stderr
+	stderr := &safeBuffer{}
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("Error: failed to start %s.\n\nCommand:\n  %s\n\nReason:\n  %v", backend, backend, err)
 	}
 
-	c := &lspClient{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}
+	c := &lspClient{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout), stderr: stderr}
 	if err := c.initialize(root); err != nil {
 		_ = c.close()
+		if stderrText := stderr.String(); stderrText != "" {
+			return nil, fmt.Errorf("%v\n\nLanguage server stderr:\n  %s", err, compactMultiline(stderrText))
+		}
 		return nil, err
 	}
 	return c, nil
+}
+
+func backendArgs(backend, root string) ([]string, error) {
+	if backend != "jdtls" {
+		return nil, nil
+	}
+	dataDir := filepath.Join(os.TempDir(), "code-laser-jdtls", sanitizePathKey(root))
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("Error: failed to create jdtls workspace directory: %v", err)
+	}
+	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", sanitizePathKey(root))
+	configDir := filepath.Join(homeDir, ".eclipse", "configuration")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		return nil, fmt.Errorf("Error: failed to create jdtls configuration directory: %v", err)
+	}
+	return []string{
+		"--jvm-arg=-Duser.home=" + homeDir,
+		"--jvm-arg=-Dosgi.configuration.area=" + configDir,
+		"-data", dataDir,
+	}, nil
+}
+
+func backendEnv(backend, root string) ([]string, error) {
+	if backend != "jdtls" {
+		return nil, nil
+	}
+	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", sanitizePathKey(root))
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		return nil, fmt.Errorf("Error: failed to create jdtls home directory: %v", err)
+	}
+	env := os.Environ()
+	env = append(env, "HOME="+homeDir)
+	env = append(env, "XDG_CONFIG_HOME="+filepath.Join(homeDir, ".config"))
+	env = append(env, "XDG_CACHE_HOME="+filepath.Join(homeDir, ".cache"))
+	env = append(env, "XDG_DATA_HOME="+filepath.Join(homeDir, ".local", "share"))
+	return env, nil
+}
+
+func sanitizePathKey(path string) string {
+	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
+	key := strings.Trim(replacer.Replace(path), "_")
+	if key == "" {
+		return "workspace"
+	}
+	return key
+}
+
+func compactMultiline(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > 12 {
+		lines = lines[:12]
+		lines = append(lines, "... stderr truncated ...")
+	}
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	return strings.Join(lines, "\n  ")
 }
 
 func resolveBackendPath(backend string) (string, error) {
