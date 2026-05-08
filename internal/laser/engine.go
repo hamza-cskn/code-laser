@@ -65,7 +65,32 @@ func Execute(cfg Config) (Report, error) {
 		}
 		return report, nil
 	}
+	if backend == "jdtls" && lastErr != nil {
+		if err := executeWithSourceFallback(cfg, &report, loc, root, lang, lastErr); err == nil {
+			return report, nil
+		}
+	}
 	return report, lastErr
+}
+
+func executeWithSourceFallback(cfg Config, report *Report, loc SourceLocation, root, lang string, cause error) error {
+	target, err := FindEnclosingSourceSymbol(root, loc, lang)
+	if err != nil {
+		return err
+	}
+	report.Target = target
+	report.Warnings = append(report.Warnings, fmt.Sprintf("LSP call hierarchy unavailable: %s", compactError(cause)))
+	report.Warnings = append(report.Warnings, "Showing source-only target and variable analysis.")
+	if cfg.IncludeReads || cfg.IncludeWrites {
+		reads, writes, err := AnalyzeVariables(root, target, lang, cfg.IncludeReads, cfg.IncludeWrites)
+		if err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Variable analysis unavailable: %v", err))
+		} else {
+			report.Reads = reads
+			report.Writes = writes
+		}
+	}
+	return nil
 }
 
 func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, backend string) error {
@@ -151,6 +176,17 @@ func isTransientLSPExit(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "EOF")
+}
+
+func compactError(err error) string {
+	if err == nil {
+		return "unknown error"
+	}
+	msg := err.Error()
+	if idx := strings.Index(msg, "\n"); idx >= 0 {
+		msg = msg[:idx]
+	}
+	return msg
 }
 
 func lspLanguageID(language string) string {
