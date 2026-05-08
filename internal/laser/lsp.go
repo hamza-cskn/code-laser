@@ -141,11 +141,12 @@ func backendArgs(backend, root string) ([]string, error) {
 	if backend != "jdtls" {
 		return nil, nil
 	}
-	dataDir := filepath.Join(os.TempDir(), "code-laser-jdtls", sanitizePathKey(root))
+	sessionKey := invocationKey(root)
+	dataDir := filepath.Join(os.TempDir(), "code-laser-jdtls", sessionKey)
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("Error: failed to create jdtls workspace directory: %v", err)
 	}
-	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", sanitizePathKey(root))
+	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", sessionKey)
 	configDir := filepath.Join(homeDir, ".eclipse", "configuration")
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		return nil, fmt.Errorf("Error: failed to create jdtls configuration directory: %v", err)
@@ -161,7 +162,7 @@ func backendEnv(backend, root string) ([]string, error) {
 	if backend != "jdtls" {
 		return nil, nil
 	}
-	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", sanitizePathKey(root))
+	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", invocationKey(root))
 	if err := os.MkdirAll(homeDir, 0o755); err != nil {
 		return nil, fmt.Errorf("Error: failed to create jdtls home directory: %v", err)
 	}
@@ -171,6 +172,10 @@ func backendEnv(backend, root string) ([]string, error) {
 	env = append(env, "XDG_CACHE_HOME="+filepath.Join(homeDir, ".cache"))
 	env = append(env, "XDG_DATA_HOME="+filepath.Join(homeDir, ".local", "share"))
 	return env, nil
+}
+
+func invocationKey(root string) string {
+	return fmt.Sprintf("%s_%d", sanitizePathKey(root), os.Getpid())
 }
 
 func sanitizePathKey(path string) string {
@@ -323,12 +328,12 @@ func (c *lspClient) request(method string, params interface{}) (json.RawMessage,
 	id := c.nextID()
 	req := map[string]interface{}{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 	if err := c.write(req); err != nil {
-		return nil, err
+		return nil, c.withServerError(err)
 	}
 	for {
 		msg, err := c.readMessage()
 		if err != nil {
-			return nil, err
+			return nil, c.withServerError(err)
 		}
 		var frame map[string]json.RawMessage
 		if err := json.Unmarshal(msg, &frame); err != nil {
@@ -349,6 +354,17 @@ func (c *lspClient) request(method string, params interface{}) (json.RawMessage,
 		}
 		return frame["result"], nil
 	}
+}
+
+func (c *lspClient) withServerError(err error) error {
+	if err == nil || c == nil || c.stderr == nil {
+		return err
+	}
+	stderrText := c.stderr.String()
+	if stderrText == "" {
+		return err
+	}
+	return fmt.Errorf("%v\n\nLanguage server stderr:\n  %s", err, compactMultiline(stderrText))
 }
 
 func (c *lspClient) notify(method string, params interface{}) error {
