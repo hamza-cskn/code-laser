@@ -13,9 +13,15 @@ import (
 
 const version = "0.1.0"
 
+var errHelp = errors.New("help requested")
+
 func Run(args []string) int {
 	cfg, err := parseArgs(args)
 	if err != nil {
+		if errors.Is(err, errHelp) {
+			_, _ = io.WriteString(os.Stdout, helpText())
+			return 0
+		}
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 2
 	}
@@ -68,26 +74,29 @@ func parseArgs(args []string) (Config, error) {
 	fs.SetOutput(io.Discard)
 
 	var (
-		upstream         bool
-		downstream       bool
-		both             bool
-		jsonOut          bool
-		mdOut            bool
-		includeExternal  bool
-		includeReads     bool
-		includeWrites    bool
-		includeVariables bool
-		noFallback       bool
-		debug            bool
-		depth            int
-		maxNodes         int
-		outFile          string
-		format           string
-		initTimeout      time.Duration
-		indexTimeout     time.Duration
-		requestTimeout   time.Duration
-		traversalTimeout time.Duration
-		lockWait         time.Duration
+		upstream           bool
+		downstream         bool
+		both               bool
+		jsonOut            bool
+		mdOut              bool
+		includeExternal    bool
+		includeReads       bool
+		includeWrites      bool
+		includeVariables   bool
+		includeProjectName bool
+		noLimitations      bool
+		showAbsPath        bool
+		noFallback         bool
+		debug              bool
+		depth              int
+		maxNodes           int
+		outFile            string
+		format             string
+		initTimeout        time.Duration
+		indexTimeout       time.Duration
+		requestTimeout     time.Duration
+		traversalTimeout   time.Duration
+		lockWait           time.Duration
 	)
 
 	fs.BoolVar(&upstream, "upstream", false, "show upstream callers")
@@ -105,6 +114,9 @@ func parseArgs(args []string) (Config, error) {
 	fs.BoolVar(&includeWrites, "write", false, "alias for --writes")
 	fs.BoolVar(&includeWrites, "writes", false, "include variable and field writes in the target function")
 	fs.BoolVar(&includeVariables, "variables", false, "include both reads and writes in the target function")
+	fs.BoolVar(&includeProjectName, "project-name", false, "include detected project name in the report")
+	fs.BoolVar(&noLimitations, "no-limitations", false, "omit the limitations section from output")
+	fs.BoolVar(&showAbsPath, "show-abs-path", false, "show absolute file paths instead of compact basenames")
 	fs.BoolVar(&noFallback, "no-fallback", false, "fail if LSP call hierarchy fails instead of source fallback")
 	fs.BoolVar(&debug, "debug", false, "enable debug tracing and verbose language-server diagnostics")
 	fs.DurationVar(&initTimeout, "init-timeout", cfg.InitTimeout, "LSP process spawn + initialize timeout")
@@ -115,6 +127,9 @@ func parseArgs(args []string) (Config, error) {
 
 	flagArgs, inputArg := normalizeArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return cfg, errHelp
+		}
 		return cfg, errors.New(usageError())
 	}
 
@@ -134,6 +149,9 @@ func parseArgs(args []string) (Config, error) {
 	cfg.IncludeExternal = includeExternal
 	cfg.IncludeReads = includeReads || includeVariables
 	cfg.IncludeWrites = includeWrites || includeVariables
+	cfg.IncludeProjectName = includeProjectName
+	cfg.NoLimitations = noLimitations
+	cfg.ShowAbsPath = showAbsPath
 	cfg.NoFallback = noFallback
 	cfg.InitTimeout = initTimeout
 	cfg.IndexTimeout = indexTimeout
@@ -187,6 +205,55 @@ func isPositiveDuration(v time.Duration) bool {
 
 func usageError() string {
 	return "Error: expected input format <file>:<line>\nExample: code-laser main.go:145"
+}
+
+func helpText() string {
+	return strings.TrimSpace(`code-laser - source-line call/dependency slice
+
+Usage:
+  code-laser <file>:<line> [flags]
+
+Examples:
+  code-laser main.go:145
+  code-laser src/main/java/App.java:42 --upstream --read --write
+  code-laser src/main/java/App.java:42 --downstream --show-abs-path --no-limitations
+
+Direction:
+  --upstream            Show callers of the target symbol.
+  --downstream          Show calls made by the target symbol.
+  --both                Show both directions. This is the default.
+
+Variable analysis:
+  --read, --reads       Include variable and field reads in the target function.
+  --write, --writes     Include variable and field writes in the target function.
+  --variables           Include both reads and writes.
+
+Output:
+  --format markdown     Output format: markdown or json. Default: markdown.
+  --md                  Alias for --format markdown.
+  --json                Alias for --format json.
+  --out <file>          Write output to a file.
+  --project-name        Include the detected project name in the report.
+  --show-abs-path       Show full absolute paths for files.
+  --no-limitations      Omit the limitations section.
+
+Graph limits:
+  --depth <n>           Recursive call depth. Default: 2.
+  --max-nodes <n>       Maximum traversed nodes. Default: 100.
+  --include-external    Include external/stdlib/third-party symbols.
+
+Java/JDTLS stability:
+  --init-timeout <d>       LSP spawn + initialize timeout. Default: 15s.
+  --index-timeout <d>      Indexing readiness timeout. Default: 120s.
+  --request-timeout <d>    Per-LSP request timeout. Default: 30s.
+  --traversal-timeout <d>  Total call-graph traversal timeout. Default: 60s.
+  --lock-wait <d>          Wait for cached jdtls workspace lock. Default: 30s.
+  --no-fallback            Fail if LSP fails instead of source-only fallback.
+  --debug                  Write debug trace to temp file. Also enabled by LASER_DEBUG=1.
+
+Supported languages:
+  go, rust, typescript, javascript, java
+`) + "\n"
 }
 
 func normalizeArgs(args []string) ([]string, string) {

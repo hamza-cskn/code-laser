@@ -25,41 +25,45 @@ func Render(r Report, format Format) (string, error) {
 
 func renderMarkdown(r Report) string {
 	var b strings.Builder
+	showAbsPath := filepath.IsAbs(r.Input.File)
 	b.WriteString("# Code Laser Report\n\n")
 	b.WriteString("## Input\n\n")
-	b.WriteString(fmt.Sprintf("- File: `%s`\n", shortPath(r.Input.File)))
+	b.WriteString(fmt.Sprintf("- File: `%s`\n", pathForDisplay(r.Input.File, showAbsPath)))
 	b.WriteString(fmt.Sprintf("- Line: `%d`\n\n", r.Input.Line))
 
 	b.WriteString("## Project\n\n")
-	b.WriteString(fmt.Sprintf("- Root: `%s`\n", compactPath(r.Project.Root)))
+	if r.Project.Name != "" {
+		b.WriteString(fmt.Sprintf("- Name: `%s`\n", r.Project.Name))
+	}
+	b.WriteString(fmt.Sprintf("- Root: `%s`\n", pathForDisplay(r.Project.Root, showAbsPath)))
 	b.WriteString(fmt.Sprintf("- Language: `%s`\n", r.Project.Language))
 	b.WriteString(fmt.Sprintf("- Backend: `%s`\n\n", r.Project.Backend))
 
 	b.WriteString("## Target\n\n")
 	b.WriteString(fmt.Sprintf("- Symbol: `%s`\n", withDetail(r.Target)))
-	b.WriteString(fmt.Sprintf("- Location: `%s`\n\n", shortLocation(r.Target, true)))
+	b.WriteString(fmt.Sprintf("- Location: `%s`\n\n", shortLocation(r.Target, true, showAbsPath)))
 
 	if len(r.Upstream) > 0 {
 		b.WriteString("## Upstream Callers\n\n")
-		renderEdgeTree(&b, r.Target, r.Upstream, true)
+		renderEdgeTree(&b, r.Target, r.Upstream, true, showAbsPath)
 		b.WriteString("\n")
 	}
 
 	if len(r.Downstream) > 0 {
 		b.WriteString("## Downstream Calls\n\n")
-		renderEdgeTree(&b, r.Target, r.Downstream, false)
+		renderEdgeTree(&b, r.Target, r.Downstream, false, showAbsPath)
 		b.WriteString("\n")
 	}
 
 	if len(r.Reads) > 0 {
 		b.WriteString("## Reads\n\n")
-		renderVariableAccesses(&b, r.Reads)
+		renderVariableAccesses(&b, r.Reads, showAbsPath)
 		b.WriteString("\n")
 	}
 
 	if len(r.Writes) > 0 {
 		b.WriteString("## Writes\n\n")
-		renderVariableAccesses(&b, r.Writes)
+		renderVariableAccesses(&b, r.Writes, showAbsPath)
 		b.WriteString("\n")
 	}
 
@@ -71,9 +75,11 @@ func renderMarkdown(r Report) string {
 		b.WriteString("\n")
 	}
 
-	b.WriteString("## Limitations\n\n")
-	for _, l := range r.Limitations {
-		b.WriteString(fmt.Sprintf("- %s\n", l))
+	if len(r.Limitations) > 0 {
+		b.WriteString("## Limitations\n\n")
+		for _, l := range r.Limitations {
+			b.WriteString(fmt.Sprintf("- %s\n", l))
+		}
 	}
 
 	return b.String()
@@ -86,13 +92,13 @@ func withDetail(s Symbol) string {
 	return s.Name + " " + s.Detail
 }
 
-func renderEdgeTree(b *strings.Builder, root Symbol, edges []Edge, upstream bool) {
+func renderEdgeTree(b *strings.Builder, root Symbol, edges []Edge, upstream bool, showAbsPath bool) {
 	adj := buildAdjacency(edges, upstream)
 	seen := map[string]struct{}{}
-	renderTreeNode(b, root, adj, 0, nil, seen)
+	renderTreeNode(b, root, adj, 0, nil, seen, showAbsPath)
 }
 
-func renderTreeNode(b *strings.Builder, sym Symbol, adj map[string][]treeEdge, depth int, incoming *Edge, seen map[string]struct{}) {
+func renderTreeNode(b *strings.Builder, sym Symbol, adj map[string][]treeEdge, depth int, incoming *Edge, seen map[string]struct{}, showAbsPath bool) {
 	indent := strings.Repeat("  ", depth)
 	prefix := "-"
 	if depth > 0 {
@@ -102,10 +108,10 @@ func renderTreeNode(b *strings.Builder, sym Symbol, adj map[string][]treeEdge, d
 	b.WriteString(indent)
 	b.WriteString(prefix)
 	b.WriteString(" `")
-	b.WriteString(shortSymbol(sym))
+	b.WriteString(shortSymbol(sym, showAbsPath))
 	b.WriteString("`")
 	if incoming != nil && incoming.CallSiteFile != "" && incoming.CallSiteLine > 0 {
-		b.WriteString(fmt.Sprintf(" (call site: `%s:%d`)", shortPath(incoming.CallSiteFile), incoming.CallSiteLine))
+		b.WriteString(fmt.Sprintf(" (call site: `%s:%d`)", pathForDisplay(incoming.CallSiteFile, showAbsPath), incoming.CallSiteLine))
 	}
 	if incoming != nil && incoming.Cycle {
 		b.WriteString(" [cycle detected]")
@@ -129,11 +135,11 @@ func renderTreeNode(b *strings.Builder, sym Symbol, adj map[string][]treeEdge, d
 		if _, ok := nextSeen[symbolRenderKey(child.Symbol)]; ok {
 			cycleEdge := child.Edge
 			cycleEdge.Cycle = true
-			renderTreeNode(b, child.Symbol, adj, depth+1, &cycleEdge, nextSeen)
+			renderTreeNode(b, child.Symbol, adj, depth+1, &cycleEdge, nextSeen, showAbsPath)
 			continue
 		}
 		edge := child.Edge
-		renderTreeNode(b, child.Symbol, adj, depth+1, &edge, nextSeen)
+		renderTreeNode(b, child.Symbol, adj, depth+1, &edge, nextSeen, showAbsPath)
 	}
 }
 
@@ -167,23 +173,23 @@ func buildAdjacency(edges []Edge, upstream bool) map[string][]treeEdge {
 			if a.CallSiteLine != b.CallSiteLine {
 				return a.CallSiteLine < b.CallSiteLine
 			}
-			ai := shortSymbol(adj[k][i].Symbol)
-			aj := shortSymbol(adj[k][j].Symbol)
+			ai := shortSymbol(adj[k][i].Symbol, false)
+			aj := shortSymbol(adj[k][j].Symbol, false)
 			return ai < aj
 		})
 	}
 	return adj
 }
 
-func shortSymbol(s Symbol) string {
-	return strings.TrimSpace(fmt.Sprintf("%s %s", s.Name, shortLocation(s, false)))
+func shortSymbol(s Symbol, showAbsPath bool) string {
+	return strings.TrimSpace(fmt.Sprintf("%s %s", s.Name, shortLocation(s, false, showAbsPath)))
 }
 
-func shortLocation(s Symbol, includeEnd bool) string {
+func shortLocation(s Symbol, includeEnd bool, showAbsPath bool) string {
 	if includeEnd && s.EndLine > 0 && s.EndLine != s.StartLine {
-		return fmt.Sprintf("%s:%d-%d", shortPath(s.File), s.StartLine, s.EndLine)
+		return fmt.Sprintf("%s:%d-%d", pathForDisplay(s.File, showAbsPath), s.StartLine, s.EndLine)
 	}
-	return fmt.Sprintf("%s:%d", shortPath(s.File), s.StartLine)
+	return fmt.Sprintf("%s:%d", pathForDisplay(s.File, showAbsPath), s.StartLine)
 }
 
 func shortPath(p string) string {
@@ -193,6 +199,17 @@ func shortPath(p string) string {
 		return p
 	}
 	return base
+}
+
+func pathForDisplay(p string, showAbsPath bool) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	if showAbsPath {
+		return p
+	}
+	if filepath.IsAbs(p) {
+		return compactPath(p)
+	}
+	return shortPath(p)
 }
 
 func symbolRenderKey(s Symbol) string {
@@ -211,7 +228,7 @@ func cloneStringSet(in map[string]struct{}) map[string]struct{} {
 	return out
 }
 
-func renderVariableAccesses(b *strings.Builder, accesses []VariableAccess) {
+func renderVariableAccesses(b *strings.Builder, accesses []VariableAccess, showAbsPath bool) {
 	grouped := map[string][]VariableAccess{}
 	var functions []string
 	seenFunctions := map[string]struct{}{}
@@ -236,7 +253,7 @@ func renderVariableAccesses(b *strings.Builder, accesses []VariableAccess) {
 			return grouped[fn][i].Name < grouped[fn][j].Name
 		})
 		for _, access := range grouped[fn] {
-			b.WriteString(fmt.Sprintf("  - `%s` `%s:%d`", access.Name, shortPath(access.File), access.Line))
+			b.WriteString(fmt.Sprintf("  - `%s` `%s:%d`", access.Name, pathForDisplay(access.File, showAbsPath), access.Line))
 			if access.Kind != "" {
 				b.WriteString(fmt.Sprintf(" [%s]", access.Kind))
 			}

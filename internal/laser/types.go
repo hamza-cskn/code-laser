@@ -18,22 +18,25 @@ const (
 )
 
 type Config struct {
-	Input           string
-	Direction       Direction
-	Depth           int
-	MaxNodes        int
-	Format          Format
-	OutFile         string
-	IncludeExternal bool
-	IncludeReads    bool
-	IncludeWrites   bool
-	NoFallback      bool
-	Debug           bool
-	InitTimeout     time.Duration
-	IndexTimeout    time.Duration
-	RequestTimeout  time.Duration
-	TraversalTimeout time.Duration
-	LockWait        time.Duration
+	Input              string
+	Direction          Direction
+	Depth              int
+	MaxNodes           int
+	Format             Format
+	OutFile            string
+	IncludeExternal    bool
+	IncludeReads       bool
+	IncludeWrites      bool
+	IncludeProjectName bool
+	NoLimitations      bool
+	ShowAbsPath        bool
+	NoFallback         bool
+	Debug              bool
+	InitTimeout        time.Duration
+	IndexTimeout       time.Duration
+	RequestTimeout     time.Duration
+	TraversalTimeout   time.Duration
+	LockWait           time.Duration
 }
 
 type SourceLocation struct {
@@ -44,6 +47,7 @@ type SourceLocation struct {
 }
 
 type ProjectInfo struct {
+	Name     string `json:"name,omitempty"`
 	Root     string `json:"root"`
 	Language string `json:"language"`
 	Backend  string `json:"backend"`
@@ -89,7 +93,7 @@ type Report struct {
 	Upstream    []Edge           `json:"upstream,omitempty"`
 	Reads       []VariableAccess `json:"reads,omitempty"`
 	Writes      []VariableAccess `json:"writes,omitempty"`
-	Limitations []string         `json:"limitations"`
+	Limitations []string         `json:"limitations,omitempty"`
 	Warnings    []string         `json:"warnings,omitempty"`
 	Stats       struct {
 		NodesVisited int `json:"nodes_visited"`

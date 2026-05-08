@@ -1,6 +1,7 @@
 package laser
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -68,11 +69,48 @@ func TestNormalizeArgsAllowsFlagsAfterInput(t *testing.T) {
 }
 
 func TestParseArgsAcceptsSingularReadWriteAliases(t *testing.T) {
-	cfg, err := parseArgs([]string{"/tmp/Example.java:10", "--read", "--write", "--variables"})
+	cfg, err := parseArgs([]string{"/tmp/Example.java:10", "--read", "--write", "--variables", "--project-name", "--no-limitations", "--show-abs-path"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !cfg.IncludeReads || !cfg.IncludeWrites {
 		t.Fatalf("expected read/write analysis enabled: %#v", cfg)
+	}
+	if !cfg.IncludeProjectName || !cfg.NoLimitations || !cfg.ShowAbsPath {
+		t.Fatalf("expected output flags enabled: %#v", cfg)
+	}
+}
+
+func TestParseArgsHelp(t *testing.T) {
+	_, err := parseArgs([]string{"--help"})
+	if err != errHelp {
+		t.Fatalf("expected help error, got %v", err)
+	}
+}
+
+func TestRenderMarkdownAbsPathProjectNameNoLimitations(t *testing.T) {
+	abs := filepath.ToSlash(filepath.Join("/", "repo", "src", "App.java"))
+	var r Report
+	r.Tool = "code-laser"
+	r.Version = version
+	r.GeneratedAt = time.Now()
+	r.Input.File = abs
+	r.Input.Line = 10
+	r.Project.Name = "repo"
+	r.Project.Root = filepath.ToSlash(filepath.Join("/", "repo"))
+	r.Project.Language = "java"
+	r.Project.Backend = "jdtls"
+	r.Target = Symbol{Name: "run() : void", File: abs, StartLine: 10, EndLine: 12}
+	r.Reads = []VariableAccess{{Function: "run() : void", Name: "this.value", File: abs, Line: 11, Kind: "field"}}
+
+	out := renderMarkdown(r)
+	if !strings.Contains(out, "- Name: `repo`") {
+		t.Fatalf("expected project name:\n%s", out)
+	}
+	if !strings.Contains(out, abs+":10-12") || !strings.Contains(out, abs+":11") {
+		t.Fatalf("expected absolute paths:\n%s", out)
+	}
+	if strings.Contains(out, "## Limitations") {
+		t.Fatalf("expected limitations omitted:\n%s", out)
 	}
 }

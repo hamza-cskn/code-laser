@@ -18,11 +18,13 @@ func Execute(cfg Config) (Report, error) {
 	report.Tool = "code-laser"
 	report.Version = version
 	report.GeneratedAt = time.Now().UTC()
-	report.Limitations = []string{
-		"dynamic calls may be incomplete",
-		"interface dispatch may be incomplete",
-		"reflection is not analyzed",
-		"runtime config is not evaluated",
+	if !cfg.NoLimitations {
+		report.Limitations = []string{
+			"dynamic calls may be incomplete",
+			"interface dispatch may be incomplete",
+			"reflection is not analyzed",
+			"runtime config is not evaluated",
+		}
 	}
 
 	loc, err := ParseInput(cfg.Input)
@@ -41,9 +43,16 @@ func Execute(cfg Config) (Report, error) {
 	rel, _ := filepath.Rel(root, loc.AbsFile)
 	loc.RelFile = filepath.ToSlash(rel)
 
-	report.Input.File = loc.RelFile
+	if cfg.ShowAbsPath {
+		report.Input.File = loc.AbsFile
+	} else {
+		report.Input.File = loc.RelFile
+	}
 	report.Input.Line = loc.Line1
 	report.Project = ProjectInfo{Root: root, Language: lang, Backend: backend}
+	if cfg.IncludeProjectName {
+		report.Project.Name = filepath.Base(root)
+	}
 	report.Stats.Depth = cfg.Depth
 	report.Stats.MaxNodes = cfg.MaxNodes
 	sweepJDTLSWorkspaces(cfg)
@@ -90,9 +99,12 @@ func executeWithSourceFallback(cfg Config, report *Report, loc SourceLocation, r
 		return err
 	}
 	report.Target = target
+	if cfg.ShowAbsPath && !filepath.IsAbs(report.Target.File) {
+		report.Target.File = filepath.ToSlash(filepath.Join(root, filepath.FromSlash(report.Target.File)))
+	}
 	report.Warnings = append(report.Warnings, fmt.Sprintf("LSP call hierarchy unavailable: %s", compactError(cause)))
 	report.Warnings = append(report.Warnings, "Showing source-only target and variable analysis.")
-	if strings.Contains(strings.ToLower(report.Project.Backend), "jdtls") {
+	if !cfg.NoLimitations && strings.Contains(strings.ToLower(report.Project.Backend), "jdtls") {
 		report.Limitations = append(report.Limitations, "jdtls call hierarchy unavailable in this run; using source fallback")
 		if tail := stderrTailFromError(cause, 20); tail != "" {
 			report.Limitations = append(report.Limitations, fmt.Sprintf("jdtls stderr (last 20 lines): %s", strings.ReplaceAll(tail, "\n", " | ")))
@@ -172,7 +184,7 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 			}
 		}
 	}
-	target := toSymbol(targetItem, root)
+	target := toSymbol(targetItem, root, cfg.ShowAbsPath)
 	report.Target = target
 	if cfg.IncludeReads || cfg.IncludeWrites {
 		reads, writes, err := AnalyzeVariables(root, target, lang, cfg.IncludeReads, cfg.IncludeWrites)
@@ -188,7 +200,7 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionDownstream {
 		dfsStart := time.Now()
-		down, hitMax, err := walkDownstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout)
+		down, hitMax, err := walkDownstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout, cfg.ShowAbsPath)
 		if err != nil {
 			return fmt.Errorf("Error: failed to resolve downstream calls: %v", err)
 		}
@@ -203,7 +215,7 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionUpstream {
 		dfsStart := time.Now()
-		up, hitMax, err := walkUpstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout)
+		up, hitMax, err := walkUpstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout, cfg.ShowAbsPath)
 		if err != nil {
 			return fmt.Errorf("Error: failed to resolve upstream callers: %v", err)
 		}
@@ -407,7 +419,7 @@ func pickBestItem(items []lspCallHierarchyItem, targetLine0 int) lspCallHierarch
 	return items[0]
 }
 
-func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool, reqTimeout time.Duration) ([]Edge, bool, error) {
+func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool, reqTimeout time.Duration, showAbsPath bool) ([]Edge, bool, error) {
 	var out []Edge
 	hitMax := false
 
@@ -438,8 +450,8 @@ func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCal
 				continue
 			}
 			toKey := symbolKey(call.To)
-			from := toSymbol(item, root)
-			to := toSymbol(call.To, root)
+			from := toSymbol(item, root, showAbsPath)
+			to := toSymbol(call.To, root, showAbsPath)
 			edge := Edge{From: from, To: to, Confidence: "high"}
 			if len(call.FromRanges) > 0 {
 				edge.CallSiteFile = from.File
@@ -471,7 +483,7 @@ func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCal
 	return out, hitMax, err
 }
 
-func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool, reqTimeout time.Duration) ([]Edge, bool, error) {
+func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool, reqTimeout time.Duration, showAbsPath bool) ([]Edge, bool, error) {
 	var out []Edge
 	hitMax := false
 
@@ -502,8 +514,8 @@ func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallH
 				continue
 			}
 			fromKey := symbolKey(call.From)
-			from := toSymbol(call.From, root)
-			to := toSymbol(item, root)
+			from := toSymbol(call.From, root, showAbsPath)
+			to := toSymbol(item, root, showAbsPath)
 			edge := Edge{From: from, To: to, Confidence: "high"}
 			if len(call.FromRanges) > 0 {
 				edge.CallSiteFile = from.File
@@ -536,17 +548,20 @@ func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallH
 	return out, hitMax, err
 }
 
-func toSymbol(item lspCallHierarchyItem, root string) Symbol {
+func toSymbol(item lspCallHierarchyItem, root string, showAbsPath bool) Symbol {
 	p := uriToPath(item.URI)
-	rel, err := filepath.Rel(root, p)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		rel = p
+	file := p
+	if !showAbsPath {
+		rel, err := filepath.Rel(root, p)
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			file = rel
+		}
 	}
-	rel = filepath.ToSlash(rel)
+	file = filepath.ToSlash(file)
 	return Symbol{
 		Name:      item.Name,
 		Detail:    strings.TrimSpace(item.Detail),
-		File:      rel,
+		File:      file,
 		StartLine: item.Range.Start.Line + 1,
 		EndLine:   item.Range.End.Line + 1,
 	}
