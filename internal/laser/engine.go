@@ -78,6 +78,15 @@ func Execute(cfg Config) (Report, error) {
 	}
 	target := toSymbol(targetItem, root)
 	report.Target = target
+	if cfg.IncludeReads || cfg.IncludeWrites {
+		reads, writes, err := AnalyzeVariables(root, target, lang, cfg.IncludeReads, cfg.IncludeWrites)
+		if err != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("Variable analysis unavailable: %v", err))
+		} else {
+			report.Reads = reads
+			report.Writes = writes
+		}
+	}
 
 	visitedCount := map[string]struct{}{}
 

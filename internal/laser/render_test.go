@@ -29,6 +29,8 @@ func TestRenderMarkdownUsesCompactTree(t *testing.T) {
 		{From: parent, To: ready, CallSiteFile: parent.File, CallSiteLine: 72},
 		{From: ready, To: guest, CallSiteFile: ready.File, CallSiteLine: 72},
 	}
+	r.Reads = []VariableAccess{{Function: parent.Name, Name: "game.Started", File: parent.File, Line: 60, Kind: "field"}}
+	r.Writes = []VariableAccess{{Function: parent.Name, Name: "this.started", File: parent.File, Line: 61, Kind: "field"}}
 
 	out := renderMarkdown(r)
 	if strings.Count(out, "notNull(T, Object)") != 1 {
@@ -44,5 +46,23 @@ func TestRenderMarkdownUsesCompactTree(t *testing.T) {
 	wantNested := "    - `addAsGuest(UUID) : boolean AbstractMatch.java:78`"
 	if !strings.Contains(out, wantNested) {
 		t.Fatalf("expected nested child %q in output:\n%s", wantNested, out)
+	}
+	if !strings.Contains(out, "## Reads") || !strings.Contains(out, "`game.Started` `AbstractMatch.java:60`") {
+		t.Fatalf("expected reads section in output:\n%s", out)
+	}
+	if !strings.Contains(out, "## Writes") || !strings.Contains(out, "`this.started` `AbstractMatch.java:61`") {
+		t.Fatalf("expected writes section in output:\n%s", out)
+	}
+}
+
+func TestNormalizeArgsAllowsFlagsAfterInput(t *testing.T) {
+	flags, input := normalizeArgs([]string{"Example.java:10", "--variables", "--depth", "3"})
+	if input != "Example.java:10" {
+		t.Fatalf("input = %q", input)
+	}
+	got := strings.Join(flags, " ")
+	want := "--variables --depth 3"
+	if got != want {
+		t.Fatalf("flags = %q, want %q", got, want)
 	}
 }

@@ -23,9 +23,15 @@ code-laser <file>:<line> --both
 code-laser <file>:<line> --depth 3
 code-laser <file>:<line> --json
 code-laser <file>:<line> --out report.md
+code-laser <file>:<line> --reads
+code-laser <file>:<line> --writes
+code-laser <file>:<line> --variables
 ```
 
 Default behavior is `--both --depth 2 --format markdown --max-nodes 100`.
+
+Variable analysis is heuristic and currently scans the target function for local,
+parameter, and field reads/writes in Go and Java source.
 
 ## Build
 

@@ -25,6 +25,8 @@ type Config struct {
 	Format          Format
 	OutFile         string
 	IncludeExternal bool
+	IncludeReads    bool
+	IncludeWrites   bool
 }
 
 type SourceLocation struct {
@@ -58,6 +60,14 @@ type Edge struct {
 	Truncated    bool   `json:"truncated,omitempty"`
 }
 
+type VariableAccess struct {
+	Function string `json:"function"`
+	Name     string `json:"name"`
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Kind     string `json:"kind"`
+}
+
 type Report struct {
 	Tool        string    `json:"tool"`
 	Version     string    `json:"version"`
@@ -66,12 +76,14 @@ type Report struct {
 		File string `json:"file"`
 		Line int    `json:"line"`
 	} `json:"input"`
-	Project     ProjectInfo `json:"project"`
-	Target      Symbol      `json:"target"`
-	Downstream  []Edge      `json:"downstream,omitempty"`
-	Upstream    []Edge      `json:"upstream,omitempty"`
-	Limitations []string    `json:"limitations"`
-	Warnings    []string    `json:"warnings,omitempty"`
+	Project     ProjectInfo      `json:"project"`
+	Target      Symbol           `json:"target"`
+	Downstream  []Edge           `json:"downstream,omitempty"`
+	Upstream    []Edge           `json:"upstream,omitempty"`
+	Reads       []VariableAccess `json:"reads,omitempty"`
+	Writes      []VariableAccess `json:"writes,omitempty"`
+	Limitations []string         `json:"limitations"`
+	Warnings    []string         `json:"warnings,omitempty"`
 	Stats       struct {
 		NodesVisited int `json:"nodes_visited"`
 		MaxNodes     int `json:"max_nodes"`

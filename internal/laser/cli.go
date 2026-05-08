@@ -62,16 +62,19 @@ func parseArgs(args []string) (Config, error) {
 	fs.SetOutput(io.Discard)
 
 	var (
-		upstream        bool
-		downstream      bool
-		both            bool
-		jsonOut         bool
-		mdOut           bool
-		includeExternal bool
-		depth           int
-		maxNodes        int
-		outFile         string
-		format          string
+		upstream         bool
+		downstream       bool
+		both             bool
+		jsonOut          bool
+		mdOut            bool
+		includeExternal  bool
+		includeReads     bool
+		includeWrites    bool
+		includeVariables bool
+		depth            int
+		maxNodes         int
+		outFile          string
+		format           string
 	)
 
 	fs.BoolVar(&upstream, "upstream", false, "show upstream callers")
@@ -84,16 +87,20 @@ func parseArgs(args []string) (Config, error) {
 	fs.BoolVar(&jsonOut, "json", false, "alias for --format json")
 	fs.BoolVar(&mdOut, "md", false, "alias for --format markdown")
 	fs.BoolVar(&includeExternal, "include-external", false, "include external/stdlib/third-party symbols")
+	fs.BoolVar(&includeReads, "reads", false, "include variable and field reads in the target function")
+	fs.BoolVar(&includeWrites, "writes", false, "include variable and field writes in the target function")
+	fs.BoolVar(&includeVariables, "variables", false, "include both reads and writes in the target function")
 
-	if err := fs.Parse(args); err != nil {
+	flagArgs, inputArg := normalizeArgs(args)
+	if err := fs.Parse(flagArgs); err != nil {
 		return cfg, errors.New(usageError())
 	}
 
-	if fs.NArg() != 1 {
+	if inputArg == "" {
 		return cfg, errors.New(usageError())
 	}
 
-	input := fs.Arg(0)
+	input := inputArg
 	if !strings.Contains(input, ":") {
 		return cfg, errors.New(usageError())
 	}
@@ -103,6 +110,8 @@ func parseArgs(args []string) (Config, error) {
 	cfg.MaxNodes = maxNodes
 	cfg.OutFile = outFile
 	cfg.IncludeExternal = includeExternal
+	cfg.IncludeReads = includeReads || includeVariables
+	cfg.IncludeWrites = includeWrites || includeVariables
 
 	if cfg.Depth < 1 {
 		return cfg, fmt.Errorf("Error: --depth must be >= 1")
@@ -142,4 +151,36 @@ func parseArgs(args []string) (Config, error) {
 
 func usageError() string {
 	return "Error: expected input format <file>:<line>\nExample: code-laser main.go:145"
+}
+
+func normalizeArgs(args []string) ([]string, string) {
+	valueFlags := map[string]struct{}{
+		"-depth": {}, "--depth": {},
+		"-max-nodes": {}, "--max-nodes": {},
+		"-out": {}, "--out": {},
+		"-format": {}, "--format": {},
+	}
+	var flagArgs []string
+	input := ""
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "-") {
+			flagArgs = append(flagArgs, arg)
+			name := arg
+			if eq := strings.Index(arg, "="); eq >= 0 {
+				name = arg[:eq]
+			}
+			if _, ok := valueFlags[name]; ok && !strings.Contains(arg, "=") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if input == "" {
+			input = arg
+			continue
+		}
+		flagArgs = append(flagArgs, arg)
+	}
+	return flagArgs, input
 }

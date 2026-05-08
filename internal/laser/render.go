@@ -51,6 +51,18 @@ func renderMarkdown(r Report) string {
 		b.WriteString("\n")
 	}
 
+	if len(r.Reads) > 0 {
+		b.WriteString("## Reads\n\n")
+		renderVariableAccesses(&b, r.Reads)
+		b.WriteString("\n")
+	}
+
+	if len(r.Writes) > 0 {
+		b.WriteString("## Writes\n\n")
+		renderVariableAccesses(&b, r.Writes)
+		b.WriteString("\n")
+	}
+
 	if len(r.Warnings) > 0 {
 		b.WriteString("## Warnings\n\n")
 		for _, w := range r.Warnings {
@@ -197,6 +209,40 @@ func cloneStringSet(in map[string]struct{}) map[string]struct{} {
 		out[k] = struct{}{}
 	}
 	return out
+}
+
+func renderVariableAccesses(b *strings.Builder, accesses []VariableAccess) {
+	grouped := map[string][]VariableAccess{}
+	var functions []string
+	seenFunctions := map[string]struct{}{}
+	for _, access := range accesses {
+		fn := access.Function
+		if fn == "" {
+			fn = "unknown"
+		}
+		if _, ok := seenFunctions[fn]; !ok {
+			seenFunctions[fn] = struct{}{}
+			functions = append(functions, fn)
+		}
+		grouped[fn] = append(grouped[fn], access)
+	}
+	sort.Strings(functions)
+	for _, fn := range functions {
+		b.WriteString(fmt.Sprintf("- `%s`\n", fn))
+		sort.SliceStable(grouped[fn], func(i, j int) bool {
+			if grouped[fn][i].Line != grouped[fn][j].Line {
+				return grouped[fn][i].Line < grouped[fn][j].Line
+			}
+			return grouped[fn][i].Name < grouped[fn][j].Name
+		})
+		for _, access := range grouped[fn] {
+			b.WriteString(fmt.Sprintf("  - `%s` `%s:%d`", access.Name, shortPath(access.File), access.Line))
+			if access.Kind != "" {
+				b.WriteString(fmt.Sprintf(" [%s]", access.Kind))
+			}
+			b.WriteString("\n")
+		}
+	}
 }
 
 func compactPath(p string) string {
