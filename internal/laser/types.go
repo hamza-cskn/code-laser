@@ -5,6 +5,7 @@ import "time"
 type Direction string
 
 const (
+	DirectionNone       Direction = "none"
 	DirectionBoth       Direction = "both"
 	DirectionUpstream   Direction = "upstream"
 	DirectionDownstream Direction = "downstream"

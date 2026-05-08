@@ -60,7 +60,7 @@ func Run(args []string) int {
 
 func parseArgs(args []string) (Config, error) {
 	var cfg Config
-	cfg.Direction = DirectionBoth
+	cfg.Direction = DirectionNone
 	cfg.Depth = 2
 	cfg.MaxNodes = 100
 	cfg.Format = FormatMarkdown
@@ -177,7 +177,7 @@ func parseArgs(args []string) (Config, error) {
 	} else if downstream {
 		cfg.Direction = DirectionDownstream
 	} else {
-		cfg.Direction = DirectionBoth
+		cfg.Direction = DirectionNone
 	}
 
 	if jsonOut {
@@ -221,7 +221,8 @@ Examples:
 Direction:
   --upstream            Show callers of the target symbol.
   --downstream          Show calls made by the target symbol.
-  --both                Show both directions. This is the default.
+  --both                Show both directions.
+                        Without a direction flag, no call tree is expanded.
 
 Variable analysis:
   --read, --reads       Include variable and field reads in the target function.

@@ -81,6 +81,40 @@ func TestParseArgsAcceptsSingularReadWriteAliases(t *testing.T) {
 	}
 }
 
+func TestParseArgsDirectionFlagsAreOptIn(t *testing.T) {
+	cfg, err := parseArgs([]string{"/tmp/Example.java:10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Direction != DirectionNone {
+		t.Fatalf("default direction = %q, want %q", cfg.Direction, DirectionNone)
+	}
+
+	cfg, err = parseArgs([]string{"/tmp/Example.java:10", "--upstream"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Direction != DirectionUpstream {
+		t.Fatalf("--upstream direction = %q", cfg.Direction)
+	}
+
+	cfg, err = parseArgs([]string{"/tmp/Example.java:10", "--downstream"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Direction != DirectionDownstream {
+		t.Fatalf("--downstream direction = %q", cfg.Direction)
+	}
+
+	cfg, err = parseArgs([]string{"/tmp/Example.java:10", "--both"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Direction != DirectionBoth {
+		t.Fatalf("--both direction = %q", cfg.Direction)
+	}
+}
+
 func TestParseArgsHelp(t *testing.T) {
 	_, err := parseArgs([]string{"--help"})
 	if err != errHelp {
