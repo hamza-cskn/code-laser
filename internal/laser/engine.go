@@ -3,6 +3,7 @@ package laser
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -45,6 +46,7 @@ func Execute(cfg Config) (Report, error) {
 	report.Project = ProjectInfo{Root: root, Language: lang, Backend: backend}
 	report.Stats.Depth = cfg.Depth
 	report.Stats.MaxNodes = cfg.MaxNodes
+	sweepJDTLSWorkspaces(cfg)
 
 	attempts := 1
 	if backend == "jdtls" {
@@ -68,6 +70,9 @@ func Execute(cfg Config) (Report, error) {
 		}
 		return report, nil
 	}
+	if cfg.NoFallback {
+		return report, lastErr
+	}
 	if backend == "jdtls" && lastErr != nil {
 		if err := executeWithSourceFallback(cfg, &report, loc, root, lang, lastErr); err == nil {
 			return report, nil
@@ -84,6 +89,9 @@ func executeWithSourceFallback(cfg Config, report *Report, loc SourceLocation, r
 	report.Target = target
 	report.Warnings = append(report.Warnings, fmt.Sprintf("LSP call hierarchy unavailable: %s", compactError(cause)))
 	report.Warnings = append(report.Warnings, "Showing source-only target and variable analysis.")
+	if strings.Contains(strings.ToLower(report.Project.Backend), "jdtls") {
+		report.Limitations = append(report.Limitations, "jdtls call hierarchy unavailable in this run; using source fallback")
+	}
 	if cfg.IncludeReads || cfg.IncludeWrites {
 		reads, writes, err := AnalyzeVariables(root, target, lang, cfg.IncludeReads, cfg.IncludeWrites)
 		if err != nil {
@@ -97,10 +105,10 @@ func executeWithSourceFallback(cfg Config, report *Report, loc SourceLocation, r
 }
 
 func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, backend string) error {
-	ctx, cancel := withTimeout(context.Background())
-	defer cancel()
+	initCtx, initCancel := context.WithTimeout(context.Background(), cfg.InitTimeout)
+	defer initCancel()
 
-	lsp, err := newLSPClient(ctx, backend, root)
+	lsp, err := newLSPClient(initCtx, backend, root, cfg)
 	if err != nil {
 		return err
 	}
@@ -110,10 +118,19 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	if err := lsp.didOpen(uri, lspLanguageID(lang), loc.AbsFile); err != nil {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("Failed to open document in language server: %v", err))
 	}
-	if backend == "jdtls" {
-		time.Sleep(2 * time.Second)
+	indexCtx, indexCancel := context.WithTimeout(context.Background(), cfg.IndexTimeout)
+	defer indexCancel()
+	if err := lsp.waitReady(indexCtx, backend); err != nil {
+		if errors.Is(err, errIndexTimeout) {
+			return errIndexTimeout
+		}
+		return err
 	}
-	items, err := prepareCallHierarchyWithFallback(lsp, uri, loc.AbsFile, loc.Line1, root, !cfg.IncludeExternal)
+
+	traversalCtx, traversalCancel := context.WithTimeout(context.Background(), cfg.TraversalTimeout)
+	defer traversalCancel()
+
+	items, err := prepareCallHierarchyWithFallback(traversalCtx, lsp, uri, loc.AbsFile, loc.Line1, root, !cfg.IncludeExternal, cfg.RequestTimeout)
 	if err != nil {
 		return err
 	}
@@ -128,7 +145,7 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 		} else {
 			if localFromIncoming, ok := resolveLocalIncomingAnchor(lsp, targetItem, root); ok {
 				targetItem = localFromIncoming
-			} else if localFromEnclosing, ok := resolveLocalEnclosingItem(lsp, uri, loc.Line1-1, root); ok {
+			} else if localFromEnclosing, ok := resolveLocalEnclosingItem(traversalCtx, lsp, uri, loc.Line1-1, root, cfg.RequestTimeout); ok {
 				targetItem = localFromEnclosing
 			}
 		}
@@ -148,7 +165,7 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	visitedCount := map[string]struct{}{}
 
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionDownstream {
-		down, hitMax, err := walkDownstream(ctx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal)
+		down, hitMax, err := walkDownstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout)
 		if err != nil {
 			return fmt.Errorf("Error: failed to resolve downstream calls: %v", err)
 		}
@@ -159,7 +176,7 @@ func executeWithLSP(cfg Config, report *Report, loc SourceLocation, root, lang, 
 	}
 
 	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionUpstream {
-		up, hitMax, err := walkUpstream(ctx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal)
+		up, hitMax, err := walkUpstream(traversalCtx, lsp, root, targetItem, cfg.Depth, cfg.MaxNodes, visitedCount, cfg.IncludeExternal, cfg.RequestTimeout)
 		if err != nil {
 			return fmt.Errorf("Error: failed to resolve upstream callers: %v", err)
 		}
@@ -178,6 +195,9 @@ func isTransientLSPExit(err error) bool {
 		return false
 	}
 	msg := err.Error()
+	if errors.Is(err, errInitTimeout) || errors.Is(err, errIndexTimeout) {
+		return true
+	}
 	return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "EOF")
 }
 
@@ -209,7 +229,7 @@ func lspLanguageID(language string) string {
 	}
 }
 
-func prepareCallHierarchyWithFallback(c *lspClient, uri, absFile string, line1 int, root string, preferInternal bool) ([]lspCallHierarchyItem, error) {
+func prepareCallHierarchyWithFallback(ctx context.Context, c *lspClient, uri, absFile string, line1 int, root string, preferInternal bool, reqTimeout time.Duration) ([]lspCallHierarchyItem, error) {
 	line0 := line1 - 1
 	candidates := candidateCharacters(absFile, line1)
 	if len(candidates) == 0 {
@@ -219,7 +239,9 @@ func prepareCallHierarchyWithFallback(c *lspClient, uri, absFile string, line1 i
 	var lastErr error
 	var externalFallback []lspCallHierarchyItem
 	for _, char0 := range candidates {
-		items, err := c.prepareCallHierarchy(uri, line0, char0)
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		items, err := c.prepareCallHierarchy(reqCtx, uri, line0, char0)
+		cancel()
 		if err == nil && len(items) > 0 {
 			if !preferInternal {
 				return items, nil
@@ -237,10 +259,14 @@ func prepareCallHierarchyWithFallback(c *lspClient, uri, absFile string, line1 i
 	}
 
 	// Fallback: locate enclosing function-like symbol and query at its selection point.
-	dsyms, err := c.documentSymbols(uri)
+	reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+	dsyms, err := c.documentSymbols(reqCtx, uri)
+	cancel()
 	if err == nil && len(dsyms) > 0 {
 		if sym, ok := findEnclosingDocumentSymbol(dsyms, line0); ok {
-			items, pErr := c.prepareCallHierarchy(uri, sym.SelectionRange.Start.Line, sym.SelectionRange.Start.Character)
+			reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+			items, pErr := c.prepareCallHierarchy(reqCtx, uri, sym.SelectionRange.Start.Line, sym.SelectionRange.Start.Character)
+			cancel()
 			if pErr == nil && len(items) > 0 {
 				if !preferInternal {
 					return items, nil
@@ -351,7 +377,7 @@ func pickBestItem(items []lspCallHierarchyItem, targetLine0 int) lspCallHierarch
 	return items[0]
 }
 
-func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool) ([]Edge, bool, error) {
+func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool, reqTimeout time.Duration) ([]Edge, bool, error) {
 	var out []Edge
 	hitMax := false
 
@@ -369,7 +395,9 @@ func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCal
 		default:
 		}
 
-		calls, err := c.outgoing(item)
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		calls, err := c.outgoing(reqCtx, item)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -413,7 +441,7 @@ func walkDownstream(ctx context.Context, c *lspClient, root string, start lspCal
 	return out, hitMax, err
 }
 
-func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool) ([]Edge, bool, error) {
+func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallHierarchyItem, depth, maxNodes int, globalVisited map[string]struct{}, includeExternal bool, reqTimeout time.Duration) ([]Edge, bool, error) {
 	var out []Edge
 	hitMax := false
 
@@ -431,7 +459,9 @@ func walkUpstream(ctx context.Context, c *lspClient, root string, start lspCallH
 		default:
 		}
 
-		calls, err := c.incoming(item)
+		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+		calls, err := c.incoming(reqCtx, item)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -537,8 +567,10 @@ func pickLocalItem(items []lspCallHierarchyItem, targetLine0 int, root string) (
 	return lspCallHierarchyItem{}, false
 }
 
-func resolveLocalEnclosingItem(c *lspClient, uri string, line0 int, root string) (lspCallHierarchyItem, bool) {
-	dsyms, err := c.documentSymbols(uri)
+func resolveLocalEnclosingItem(ctx context.Context, c *lspClient, uri string, line0 int, root string, reqTimeout time.Duration) (lspCallHierarchyItem, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+	dsyms, err := c.documentSymbols(reqCtx, uri)
+	cancel()
 	if err != nil || len(dsyms) == 0 {
 		return lspCallHierarchyItem{}, false
 	}
@@ -546,7 +578,9 @@ func resolveLocalEnclosingItem(c *lspClient, uri string, line0 int, root string)
 	if !ok {
 		return lspCallHierarchyItem{}, false
 	}
-	items, err := c.prepareCallHierarchy(uri, sym.SelectionRange.Start.Line, sym.SelectionRange.Start.Character)
+	reqCtx, cancel = context.WithTimeout(ctx, reqTimeout)
+	items, err := c.prepareCallHierarchy(reqCtx, uri, sym.SelectionRange.Start.Line, sym.SelectionRange.Start.Character)
+	cancel()
 	if err != nil || len(items) == 0 {
 		return lspCallHierarchyItem{}, false
 	}
@@ -554,7 +588,9 @@ func resolveLocalEnclosingItem(c *lspClient, uri string, line0 int, root string)
 }
 
 func resolveLocalIncomingAnchor(c *lspClient, item lspCallHierarchyItem, root string) (lspCallHierarchyItem, bool) {
-	calls, err := c.incoming(item)
+	reqCtx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
+	calls, err := c.incoming(reqCtx, item)
+	cancel()
 	if err != nil || len(calls) == 0 {
 		return lspCallHierarchyItem{}, false
 	}

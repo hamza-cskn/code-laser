@@ -1,0 +1,63 @@
+package laser
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+func TestInvocationKeyStableByRoot(t *testing.T) {
+	root := "/tmp/example/project"
+	a := invocationKey(root)
+	b := invocationKey(root)
+	if a != b {
+		t.Fatalf("expected stable invocation key, got %q vs %q", a, b)
+	}
+}
+
+func TestReadyFromNotificationLanguageStatus(t *testing.T) {
+	msg := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "language/status",
+		"params": map[string]any{
+			"type": "Started",
+		},
+	}
+	b, _ := json.Marshal(msg)
+	if !readyFromNotification(b) {
+		t.Fatalf("expected language/status Started to mark ready")
+	}
+}
+
+func TestReadyFromNotificationProgressEnd(t *testing.T) {
+	msg := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "$/progress",
+		"params": map[string]any{
+			"value": map[string]any{
+				"kind":  "end",
+				"title": "Importing Maven project",
+			},
+		},
+	}
+	b, _ := json.Marshal(msg)
+	if !readyFromNotification(b) {
+		t.Fatalf("expected progress end with import title to mark ready")
+	}
+}
+
+func TestIsTransientLSPExitSentinels(t *testing.T) {
+	if !isTransientLSPExit(errInitTimeout) {
+		t.Fatalf("expected init timeout to be transient")
+	}
+	if !isTransientLSPExit(errIndexTimeout) {
+		t.Fatalf("expected index timeout to be transient")
+	}
+	if isTransientLSPExit(context.DeadlineExceeded) {
+		t.Fatalf("plain deadline exceeded should not be considered transient")
+	}
+	if !isTransientLSPExit(errors.New("write |1: broken pipe")) {
+		t.Fatalf("broken pipe should be transient")
+	}
+}

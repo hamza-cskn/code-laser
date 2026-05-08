@@ -27,6 +27,13 @@ type Config struct {
 	IncludeExternal bool
 	IncludeReads    bool
 	IncludeWrites   bool
+	NoFallback      bool
+	Debug           bool
+	InitTimeout     time.Duration
+	IndexTimeout    time.Duration
+	RequestTimeout  time.Duration
+	TraversalTimeout time.Duration
+	LockWait        time.Duration
 }
 
 type SourceLocation struct {

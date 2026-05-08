@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const version = "0.1.0"
@@ -57,6 +58,11 @@ func parseArgs(args []string) (Config, error) {
 	cfg.Depth = 2
 	cfg.MaxNodes = 100
 	cfg.Format = FormatMarkdown
+	cfg.InitTimeout = 15 * time.Second
+	cfg.IndexTimeout = 120 * time.Second
+	cfg.RequestTimeout = 30 * time.Second
+	cfg.TraversalTimeout = 60 * time.Second
+	cfg.LockWait = 30 * time.Second
 
 	fs := flag.NewFlagSet("code-laser", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -71,10 +77,17 @@ func parseArgs(args []string) (Config, error) {
 		includeReads     bool
 		includeWrites    bool
 		includeVariables bool
+		noFallback       bool
+		debug            bool
 		depth            int
 		maxNodes         int
 		outFile          string
 		format           string
+		initTimeout      time.Duration
+		indexTimeout     time.Duration
+		requestTimeout   time.Duration
+		traversalTimeout time.Duration
+		lockWait         time.Duration
 	)
 
 	fs.BoolVar(&upstream, "upstream", false, "show upstream callers")
@@ -92,6 +105,13 @@ func parseArgs(args []string) (Config, error) {
 	fs.BoolVar(&includeWrites, "write", false, "alias for --writes")
 	fs.BoolVar(&includeWrites, "writes", false, "include variable and field writes in the target function")
 	fs.BoolVar(&includeVariables, "variables", false, "include both reads and writes in the target function")
+	fs.BoolVar(&noFallback, "no-fallback", false, "fail if LSP call hierarchy fails instead of source fallback")
+	fs.BoolVar(&debug, "debug", false, "enable debug tracing and verbose language-server diagnostics")
+	fs.DurationVar(&initTimeout, "init-timeout", cfg.InitTimeout, "LSP process spawn + initialize timeout")
+	fs.DurationVar(&indexTimeout, "index-timeout", cfg.IndexTimeout, "language server indexing readiness timeout")
+	fs.DurationVar(&requestTimeout, "request-timeout", cfg.RequestTimeout, "per-LSP request timeout")
+	fs.DurationVar(&traversalTimeout, "traversal-timeout", cfg.TraversalTimeout, "call-graph traversal timeout")
+	fs.DurationVar(&lockWait, "lock-wait", cfg.LockWait, "max wait for java workspace lock before alternate workspace")
 
 	flagArgs, inputArg := normalizeArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -114,12 +134,22 @@ func parseArgs(args []string) (Config, error) {
 	cfg.IncludeExternal = includeExternal
 	cfg.IncludeReads = includeReads || includeVariables
 	cfg.IncludeWrites = includeWrites || includeVariables
+	cfg.NoFallback = noFallback
+	cfg.InitTimeout = initTimeout
+	cfg.IndexTimeout = indexTimeout
+	cfg.RequestTimeout = requestTimeout
+	cfg.TraversalTimeout = traversalTimeout
+	cfg.LockWait = lockWait
+	cfg.Debug = debug || os.Getenv("LASER_DEBUG") == "1" || strings.EqualFold(os.Getenv("LASER_DEBUG"), "true")
 
 	if cfg.Depth < 1 {
 		return cfg, fmt.Errorf("Error: --depth must be >= 1")
 	}
 	if cfg.MaxNodes < 1 {
 		return cfg, fmt.Errorf("Error: --max-nodes must be >= 1")
+	}
+	if !isPositiveDuration(cfg.InitTimeout) || !isPositiveDuration(cfg.IndexTimeout) || !isPositiveDuration(cfg.RequestTimeout) || !isPositiveDuration(cfg.TraversalTimeout) || !isPositiveDuration(cfg.LockWait) {
+		return cfg, fmt.Errorf("Error: timeout values must be > 0")
 	}
 
 	if both || (upstream && downstream) {
@@ -151,6 +181,10 @@ func parseArgs(args []string) (Config, error) {
 	return cfg, nil
 }
 
+func isPositiveDuration(v time.Duration) bool {
+	return v > 0
+}
+
 func usageError() string {
 	return "Error: expected input format <file>:<line>\nExample: code-laser main.go:145"
 }
@@ -161,6 +195,11 @@ func normalizeArgs(args []string) ([]string, string) {
 		"-max-nodes": {}, "--max-nodes": {},
 		"-out": {}, "--out": {},
 		"-format": {}, "--format": {},
+		"-init-timeout": {}, "--init-timeout": {},
+		"-index-timeout": {}, "--index-timeout": {},
+		"-request-timeout": {}, "--request-timeout": {},
+		"-traversal-timeout": {}, "--traversal-timeout": {},
+		"-lock-wait": {}, "--lock-wait": {},
 	}
 	var flagArgs []string
 	input := ""
