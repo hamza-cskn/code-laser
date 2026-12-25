@@ -82,26 +82,33 @@ func DetectLanguage(file string) (string, string, error) {
 		return "go", "gopls", nil
 	case ".rs":
 		return "rust", "rust-analyzer", nil
-	case ".ts", ".tsx":
+	case ".ts", ".tsx", ".mts", ".cts":
 		return "typescript", "typescript-language-server", nil
-	case ".js":
+	case ".js", ".jsx", ".mjs", ".cjs":
 		return "javascript", "typescript-language-server", nil
 	case ".java":
 		return "java", "jdtls", nil
+	case ".cs":
+		return "csharp", "csharp-ls", nil
+	case ".py", ".pyi":
+		return "python", "pyright-langserver", nil
 	default:
-		return "", "", fmt.Errorf("Error: unsupported language for file extension %q\n\nSupported languages in this build:\n  go, rust, typescript, javascript, java", ext)
+		return "", "", fmt.Errorf("Error: unsupported language for file extension %q\n\nSupported languages in this build:\n  go, java, csharp, javascript, typescript, python", ext)
 	}
 }
 
 func DetectProjectRoot(fromFile string) (string, error) {
 	markers := []string{
-		"go.mod", "Cargo.toml", "package.json", "tsconfig.json", "pom.xml", "build.gradle", "pyproject.toml", "setup.py", ".git",
+		"go.work", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+		"global.json", "Directory.Build.props", "*.sln", "*.slnx", "*.csproj",
+		"tsconfig.json", "jsconfig.json", "package.json", "pyrightconfig.json", "pyproject.toml", "setup.py", "setup.cfg", ".git",
 	}
 
 	dir := filepath.Dir(fromFile)
 	for {
 		for _, m := range markers {
-			if _, err := os.Stat(filepath.Join(dir, m)); err == nil {
+			matches, _ := filepath.Glob(filepath.Join(dir, m))
+			if len(matches) > 0 {
 				return dir, nil
 			}
 		}

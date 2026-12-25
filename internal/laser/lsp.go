@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,8 +41,12 @@ type lspClient struct {
 	exitErr       atomic.Value
 	closeOnce     sync.Once
 
-	lockFile *os.File
-	debug    *debugLogger
+	lockFile              *os.File
+	debug                 *debugLogger
+	backend               string
+	root                  string
+	serverVersion         string
+	supportsCallHierarchy bool
 }
 
 type responseEnvelope struct {
@@ -154,7 +159,7 @@ var (
 	errIndexTimeout = errors.New("lsp indexing timeout")
 )
 
-func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspClient, error) {
+func newLSPClient(processParent, initCtx context.Context, backend, root string, cfg Config) (*lspClient, error) {
 	startAt := time.Now()
 	path, err := resolveBackendPath(backend)
 	if err != nil {
@@ -164,26 +169,16 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 		if backend == "jdtls" {
 			return nil, fmt.Errorf("Error: required language server not found: jdtls\n\nInstall:\n  brew install jdtls\n\nor:\n  sdk install jdtls")
 		}
-		return nil, fmt.Errorf("Error: required language server not found: %s", backend)
+		return nil, fmt.Errorf("Error: required language server not found: %s\n\nInstall the backend documented for this language and ensure it is on PATH", backend)
 	}
 
 	args, lockFile, err := backendArgs(backend, root, cfg)
 	if err != nil {
 		return nil, err
 	}
-	processCtx, cancelProcess := context.WithCancel(context.Background())
+	processCtx, cancelProcess := context.WithCancel(processParent)
 	cmd := exec.CommandContext(processCtx, path, args...)
 	cmd.Dir = root
-	if env, envErr := backendEnv(backend, root); envErr != nil {
-		cancelProcess()
-		if lockFile != nil {
-			_ = unlockWorkspace(lockFile)
-		}
-		return nil, envErr
-	} else if len(env) > 0 {
-		cmd.Env = env
-	}
-
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancelProcess()
@@ -233,12 +228,18 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 		done:          make(chan struct{}),
 		lockFile:      lockFile,
 		debug:         dbg,
+		backend:       backend,
+		root:          root,
 	}
 	go c.readLoop()
 	initAt := time.Now()
-	if err := c.initialize(ctx, root); err != nil {
+	if err := c.initialize(initCtx, root); err != nil {
 		_ = c.close()
 		return nil, c.withServerError(err)
+	}
+	if backend == "csharp-ls" && !versionAtLeast(c.serverVersion, 0, 27, 0) {
+		_ = c.close()
+		return nil, fmt.Errorf("Error: csharp-ls 0.27.0 or newer is required for outgoing calls (server reported %q)", c.serverVersion)
 	}
 	if c.debug != nil {
 		c.debug.logf("phase=initialize duration_ms=%d", time.Since(initAt).Milliseconds())
@@ -250,9 +251,30 @@ func newLSPClient(ctx context.Context, backend, root string, cfg Config) (*lspCl
 	return c, nil
 }
 
+func versionAtLeast(version string, major, minor, patch int) bool {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	var gotMajor, gotMinor, gotPatch int
+	if _, err := fmt.Sscanf(version, "%d.%d.%d", &gotMajor, &gotMinor, &gotPatch); err != nil {
+		return false
+	}
+	if gotMajor != major {
+		return gotMajor > major
+	}
+	if gotMinor != minor {
+		return gotMinor > minor
+	}
+	return gotPatch >= patch
+}
+
 func backendArgs(backend, root string, cfg Config) ([]string, *os.File, error) {
-	if backend != "jdtls" {
+	if backend == "typescript-language-server" || backend == "pyright-langserver" {
+		return []string{"--stdio"}, nil, nil
+	}
+	if backend == "csharp-ls" || backend == "gopls" || backend == "rust-analyzer" {
 		return nil, nil, nil
+	}
+	if backend != "jdtls" {
+		return nil, nil, fmt.Errorf("Error: unsupported language server backend: %s", backend)
 	}
 	base := filepath.Join(os.TempDir(), "code-laser-jdtls")
 	sessionKey := invocationKey(root)
@@ -276,14 +298,12 @@ func backendArgs(backend, root string, cfg Config) ([]string, *os.File, error) {
 		if !locked {
 			continue
 		}
-		homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", sessionKey+suffix)
-		configDir := filepath.Join(homeDir, ".eclipse", "configuration")
+		configDir := filepath.Join(dataDir, ".configuration")
 		if err := os.MkdirAll(configDir, 0o755); err != nil {
 			_ = unlockWorkspace(lockFile)
 			return nil, nil, fmt.Errorf("Error: failed to create jdtls configuration directory: %v", err)
 		}
 		args := []string{
-			"--jvm-arg=-Duser.home=" + homeDir,
 			"--jvm-arg=-Dosgi.configuration.area=" + configDir,
 			"-data", dataDir,
 		}
@@ -333,22 +353,6 @@ func unlockWorkspace(f *os.File) error {
 	}
 	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 	return f.Close()
-}
-
-func backendEnv(backend, root string) ([]string, error) {
-	if backend != "jdtls" {
-		return nil, nil
-	}
-	homeDir := filepath.Join(os.TempDir(), "code-laser-jdtls-home", invocationKey(root))
-	if err := os.MkdirAll(homeDir, 0o755); err != nil {
-		return nil, fmt.Errorf("Error: failed to create jdtls home directory: %v", err)
-	}
-	env := os.Environ()
-	env = append(env, "HOME="+homeDir)
-	env = append(env, "XDG_CONFIG_HOME="+filepath.Join(homeDir, ".config"))
-	env = append(env, "XDG_CACHE_HOME="+filepath.Join(homeDir, ".cache"))
-	env = append(env, "XDG_DATA_HOME="+filepath.Join(homeDir, ".local", "share"))
-	return env, nil
 }
 
 func invocationKey(root string) string {
@@ -427,24 +431,50 @@ func (c *lspClient) close() error {
 
 func (c *lspClient) initialize(ctx context.Context, root string) error {
 	params := map[string]interface{}{
-		"processId": nil,
-		"rootUri":   pathToURI(root),
+		"processId":        nil,
+		"rootUri":          pathToURI(root),
+		"workspaceFolders": []map[string]string{{"uri": pathToURI(root), "name": filepath.Base(root)}},
 		"capabilities": map[string]interface{}{
+			"general": map[string]interface{}{"positionEncodings": []string{"utf-16"}},
 			"window": map[string]interface{}{
 				"workDoneProgress": true,
 			},
+			"workspace": map[string]interface{}{
+				"configuration":    true,
+				"workspaceFolders": true,
+			},
 			"textDocument": map[string]interface{}{
-				"callHierarchy": map[string]interface{}{"dynamicRegistration": false},
+				"callHierarchy":  map[string]interface{}{"dynamicRegistration": false},
+				"documentSymbol": map[string]interface{}{"hierarchicalDocumentSymbolSupport": true},
 			},
 		},
 		"clientInfo": map[string]interface{}{"name": "code-laser", "version": version},
 	}
-	_, err := c.request(ctx, "initialize", params)
+	res, err := c.request(ctx, "initialize", params)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return errInitTimeout
 		}
 		return fmt.Errorf("Error: failed to initialize language server: %v", err)
+	}
+	var initResult struct {
+		Capabilities struct {
+			CallHierarchyProvider json.RawMessage `json:"callHierarchyProvider"`
+			PositionEncoding      string          `json:"positionEncoding"`
+		} `json:"capabilities"`
+		ServerInfo struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(res, &initResult); err != nil {
+		return fmt.Errorf("Error: invalid initialize response: %v", err)
+	}
+	provider := strings.TrimSpace(string(initResult.Capabilities.CallHierarchyProvider))
+	c.supportsCallHierarchy = provider != "" && provider != "null" && provider != "false"
+	c.serverVersion = strings.TrimSpace(initResult.ServerInfo.Version)
+	if !c.supportsCallHierarchy {
+		return fmt.Errorf("Error: %s does not advertise call hierarchy support", c.backend)
 	}
 	return c.notify("initialized", map[string]interface{}{})
 }
@@ -484,22 +514,41 @@ func readyFromNotification(msg json.RawMessage) bool {
 			Type string `json:"type"`
 		}
 		_ = json.Unmarshal(frame["params"], &params)
-		return strings.EqualFold(params.Type, "Started")
-	}
-	if method == "$/progress" {
-		var params struct {
-			Value struct {
-				Kind  string `json:"kind"`
-				Title string `json:"title"`
-			} `json:"value"`
-		}
-		_ = json.Unmarshal(frame["params"], &params)
-		title := strings.ToLower(params.Value.Title)
-		if params.Value.Kind == "end" && (strings.Contains(title, "import") || strings.Contains(title, "build") || strings.Contains(title, "validat")) {
-			return true
-		}
+		return strings.EqualFold(params.Type, "ServiceReady")
 	}
 	return false
+}
+
+func buildCompleteFromNotification(msg json.RawMessage) bool {
+	var frame struct {
+		Method string `json:"method"`
+		Params struct {
+			Value struct {
+				Kind    string `json:"kind"`
+				Title   string `json:"title"`
+				Message string `json:"message"`
+			} `json:"value"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(msg, &frame) != nil || frame.Method != "$/progress" {
+		return false
+	}
+	return frame.Params.Value.Kind == "end" && (strings.EqualFold(frame.Params.Value.Title, "Building") || strings.EqualFold(frame.Params.Value.Message, "Building"))
+}
+
+func (c *lspClient) waitDocumentReady(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return errIndexTimeout
+		case <-c.done:
+			return c.exitError()
+		case msg := <-c.notifications:
+			if buildCompleteFromNotification(msg) {
+				return nil
+			}
+		}
+	}
 }
 
 func (c *lspClient) prepareCallHierarchy(ctx context.Context, uri string, line0, char0 int) ([]lspCallHierarchyItem, error) {
@@ -687,6 +736,10 @@ func (c *lspClient) readLoop() {
 			}
 			continue
 		}
+		if frame["method"] != nil {
+			c.handleServerRequest(frame)
+			continue
+		}
 		var respID int64
 		if err := json.Unmarshal(frame["id"], &respID); err != nil {
 			continue
@@ -704,6 +757,27 @@ func (c *lspClient) readLoop() {
 		}
 		ch <- responseEnvelope{result: frame["result"]}
 	}
+}
+
+func (c *lspClient) handleServerRequest(frame map[string]json.RawMessage) {
+	var method string
+	_ = json.Unmarshal(frame["method"], &method)
+	var result interface{}
+	switch method {
+	case "workspace/configuration":
+		var params struct {
+			Items []interface{} `json:"items"`
+		}
+		_ = json.Unmarshal(frame["params"], &params)
+		result = make([]interface{}, len(params.Items))
+	case "workspace/workspaceFolders":
+		result = []map[string]string{{"uri": pathToURI(c.root), "name": filepath.Base(c.root)}}
+	default:
+		result = nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.writeLocked(map[string]interface{}{"jsonrpc": "2.0", "id": json.RawMessage(frame["id"]), "result": result})
 }
 
 func (c *lspClient) failPending(err error) {
@@ -759,17 +833,16 @@ func (c *lspClient) readMessage() ([]byte, error) {
 
 func pathToURI(path string) string {
 	abs, _ := filepath.Abs(path)
-	abs = filepath.ToSlash(abs)
-	if strings.HasPrefix(abs, "/") {
-		return "file://" + abs
-	}
-	return "file:///" + abs
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String()
 }
 
 func uriToPath(uri string) string {
-	if strings.HasPrefix(uri, "file://") {
-		p := strings.TrimPrefix(uri, "file://")
-		return filepath.FromSlash(p)
+	u, err := url.Parse(uri)
+	if err == nil && u.Scheme == "file" {
+		p, unescapeErr := url.PathUnescape(u.EscapedPath())
+		if unescapeErr == nil {
+			return filepath.FromSlash(p)
+		}
 	}
 	return uri
 }

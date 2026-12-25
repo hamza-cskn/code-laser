@@ -1,0 +1,20 @@
+{
+  "name": "code-laser-local",
+  "interface": {
+    "displayName": "Code Laser Local"
+  },
+  "plugins": [
+    {
+      "name": "code-laser",
+      "source": {
+        "source": "local",
+        "path": "./plugins/code-laser"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "code-laser-local",
+  "description": "Local Code Laser navigation plugin.",
+  "owner": {
+    "name": "Local developer"
+  },
+  "plugins": [
+    {
+      "name": "code-laser",
+      "source": "./plugins/code-laser",
+      "description": "Inspect static callers and callees around a source line."
+    }
+  ]
+}

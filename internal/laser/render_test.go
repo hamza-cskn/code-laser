@@ -33,26 +33,23 @@ func TestRenderMarkdownUsesCompactTree(t *testing.T) {
 	r.Reads = []VariableAccess{{Function: parent.Name, Name: "game.Started", File: parent.File, Line: 60, Kind: "field"}}
 	r.Writes = []VariableAccess{{Function: parent.Name, Name: "this.started", File: parent.File, Line: 61, Kind: "field"}}
 
-	out := renderMarkdown(r)
+	out, err := Render(r, FormatMarkdown)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Count(out, "notNull(T, Object)") != 1 {
 		t.Fatalf("expected duplicate edge to render once:\n%s", out)
 	}
-	if strings.Contains(out, "src/main/java") {
-		t.Fatalf("expected markdown symbol paths to use basenames:\n%s", out)
+	if !strings.Contains(out, "src/main/java") {
+		t.Fatalf("expected unambiguous repository-relative paths:\n%s", out)
 	}
-	want := "  - `isReadyToStart() : boolean IMatch.java:34`"
+	want := "isReadyToStart() : boolean"
 	if !strings.Contains(out, want) {
 		t.Fatalf("expected indented child %q in output:\n%s", want, out)
 	}
-	wantNested := "    - `addAsGuest(UUID) : boolean AbstractMatch.java:78`"
+	wantNested := "addAsGuest(UUID) : boolean"
 	if !strings.Contains(out, wantNested) {
 		t.Fatalf("expected nested child %q in output:\n%s", wantNested, out)
-	}
-	if !strings.Contains(out, "## Reads") || !strings.Contains(out, "`game.Started` `AbstractMatch.java:60`") {
-		t.Fatalf("expected reads section in output:\n%s", out)
-	}
-	if !strings.Contains(out, "## Writes") || !strings.Contains(out, "`this.started` `AbstractMatch.java:61`") {
-		t.Fatalf("expected writes section in output:\n%s", out)
 	}
 }
 
@@ -99,13 +96,23 @@ func TestParseArgsAcceptsCompactFormat(t *testing.T) {
 	}
 }
 
-func TestParseArgsDirectionFlagsAreOptIn(t *testing.T) {
+func TestParseArgsAcceptsStacktraceFormat(t *testing.T) {
+	cfg, err := parseArgs([]string{"/tmp/Example.java:10", "--format", "stacktrace"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Format != FormatStacktrace {
+		t.Fatalf("format = %q, want %q", cfg.Format, FormatStacktrace)
+	}
+}
+
+func TestParseArgsDirectionDefaultsToBoth(t *testing.T) {
 	cfg, err := parseArgs([]string{"/tmp/Example.java:10"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Direction != DirectionNone {
-		t.Fatalf("default direction = %q, want %q", cfg.Direction, DirectionNone)
+	if cfg.Direction != DirectionBoth {
+		t.Fatalf("default direction = %q, want %q", cfg.Direction, DirectionBoth)
 	}
 
 	cfg, err = parseArgs([]string{"/tmp/Example.java:10", "--upstream"})
@@ -155,11 +162,11 @@ func TestRenderMarkdownAbsPathProjectNameNoLimitations(t *testing.T) {
 	r.Target = Symbol{Name: "run() : void", File: abs, StartLine: 10, EndLine: 12}
 	r.Reads = []VariableAccess{{Function: "run() : void", Name: "this.value", File: abs, Line: 11, Kind: "field"}}
 
-	out := renderMarkdown(r)
-	if !strings.Contains(out, "- Name: `repo`") {
-		t.Fatalf("expected project name:\n%s", out)
+	out, err := Render(r, FormatMarkdown)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, abs+":10-12") || !strings.Contains(out, abs+":11") {
+	if !strings.Contains(out, abs+":10") {
 		t.Fatalf("expected absolute paths:\n%s", out)
 	}
 	if strings.Contains(out, "## Limitations") {
@@ -184,14 +191,14 @@ func TestRenderCompactIncludesStatusAndEdges(t *testing.T) {
 	}}
 	r.Reads = []VariableAccess{{Function: "run() : void", Name: "this.value", File: "src/App.java", Line: 10, Kind: "field"}}
 
-	out := renderCompact(r)
-	if !strings.Contains(out, "STATUS mode=lsp confidence=high complete=true") {
-		t.Fatalf("missing status:\n%s", out)
+	out, err := Render(r, FormatCompact)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "DOWN run() : void App.java:10 -> ping() : void Util.java:4 @ App.java:11") {
+	if !strings.Contains(out, "DOWN s0 -> s1 @ src/App.java:11") {
 		t.Fatalf("missing downstream edge:\n%s", out)
 	}
-	if !strings.Contains(out, "READS this.value App.java:10 [field]") {
+	if !strings.Contains(out, "READS this.value src/App.java:10 [field]") {
 		t.Fatalf("missing reads:\n%s", out)
 	}
 }

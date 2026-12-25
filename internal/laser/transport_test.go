@@ -137,6 +137,26 @@ func TestConcurrentRequestsNoMalformedFrames(t *testing.T) {
 	}
 }
 
+func TestServerRequestReceivesResponse(t *testing.T) {
+	c, inR, outW := newPipeLSPClient()
+	defer c.closeTest()
+	c.root = "/repo"
+	if err := writeFrame(outW, map[string]any{"jsonrpc": "2.0", "id": 77, "method": "workspace/configuration", "params": map[string]any{"items": []any{map[string]any{"section": "python"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := readFrame(bufio.NewReader(inR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response map[string]json.RawMessage
+	if err := json.Unmarshal(msg, &response); err != nil {
+		t.Fatal(err)
+	}
+	if string(response["id"]) != "77" || string(response["result"]) != "[null]" {
+		t.Fatalf("unexpected response: %s", msg)
+	}
+}
+
 func TestBackendArgsUsesAltWorkspaceWhenPrimaryLocked(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)

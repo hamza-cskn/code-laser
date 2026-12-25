@@ -28,14 +28,25 @@ func Run(args []string) int {
 
 	report, err := Execute(cfg)
 	if err != nil {
+		if cfg.Format == FormatJSON {
+			report.Warnings = append(report.Warnings, err.Error())
+			markRequestedSectionsFailed(&report, cfg, err)
+			if output, renderErr := RenderWithConfig(report, cfg); renderErr == nil {
+				_, _ = io.WriteString(os.Stdout, output+"\n")
+			}
+		}
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	}
 
-	output, err := Render(report, cfg.Format)
+	output, err := RenderWithConfig(report, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
+	}
+	exitCode := 0
+	if reportHasRequestedFailure(report) {
+		exitCode = 1
 	}
 
 	if cfg.OutFile != "" {
@@ -48,22 +59,38 @@ func Run(args []string) int {
 			return 1
 		}
 		_, _ = io.WriteString(os.Stdout, cfg.OutFile+"\n")
-		return 0
+		return exitCode
 	}
 
 	_, _ = io.WriteString(os.Stdout, output)
 	if !strings.HasSuffix(output, "\n") {
 		_, _ = io.WriteString(os.Stdout, "\n")
 	}
-	return 0
+	return exitCode
+}
+
+func markRequestedSectionsFailed(report *Report, cfg Config, cause error) {
+	reason := compactError(cause)
+	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionUpstream {
+		report.Sections.Upstream = SectionStatus{State: SectionFailed, Evidence: "lsp", Reason: reason}
+	}
+	if cfg.Direction == DirectionBoth || cfg.Direction == DirectionDownstream {
+		report.Sections.Downstream = SectionStatus{State: SectionFailed, Evidence: "lsp", Reason: reason}
+	}
 }
 
 func parseArgs(args []string) (Config, error) {
 	var cfg Config
-	cfg.Direction = DirectionNone
+	cfg.Direction = DirectionBoth
 	cfg.Depth = 2
 	cfg.MaxNodes = 100
-	cfg.Format = FormatMarkdown
+	cfg.MaxEdges = 200
+	cfg.MaxBytes = 16000
+	cfg.MaxSourceLines = 60
+	cfg.Format = FormatCompact
+	cfg.Verbosity = VerbosityNormal
+	cfg.Source = SourceAuto
+	cfg.Timeout = 60 * time.Second
 	cfg.InitTimeout = 15 * time.Second
 	cfg.IndexTimeout = 120 * time.Second
 	cfg.RequestTimeout = 30 * time.Second
@@ -91,8 +118,16 @@ func parseArgs(args []string) (Config, error) {
 		debug              bool
 		depth              int
 		maxNodes           int
+		maxEdges           int
+		maxBytes           int
+		maxSourceLines     int
 		outFile            string
 		format             string
+		verbosity          string
+		source             string
+		direction          string
+		root               string
+		totalTimeout       time.Duration
 		initTimeout        time.Duration
 		indexTimeout       time.Duration
 		requestTimeout     time.Duration
@@ -103,10 +138,17 @@ func parseArgs(args []string) (Config, error) {
 	fs.BoolVar(&upstream, "upstream", false, "show upstream callers")
 	fs.BoolVar(&downstream, "downstream", false, "show downstream calls")
 	fs.BoolVar(&both, "both", false, "show both upstream and downstream")
+	fs.StringVar(&direction, "direction", "both", "call direction: both|upstream|downstream|none")
 	fs.IntVar(&depth, "depth", 2, "recursive depth")
 	fs.IntVar(&maxNodes, "max-nodes", 100, "maximum traversed nodes")
+	fs.IntVar(&maxEdges, "max-edges", 200, "maximum collected call edges")
+	fs.IntVar(&maxBytes, "max-bytes", 16000, "maximum serialized UTF-8 bytes")
+	fs.IntVar(&maxSourceLines, "max-source-lines", 60, "maximum source excerpt lines")
 	fs.StringVar(&outFile, "out", "", "write output to file")
-	fs.StringVar(&format, "format", "markdown", "output format: markdown|json|compact")
+	fs.StringVar(&format, "format", "compact", "output format: markdown|json|compact|stacktrace")
+	fs.StringVar(&verbosity, "verbosity", "normal", "report detail: brief|normal|full")
+	fs.StringVar(&source, "source", "auto", "source excerpts: auto|none|target|neighbors")
+	fs.StringVar(&root, "root", "", "override detected project root")
 	fs.BoolVar(&jsonOut, "json", false, "alias for --format json")
 	fs.BoolVar(&mdOut, "md", false, "alias for --format markdown")
 	fs.BoolVar(&compactOut, "compact", false, "alias for --format compact")
@@ -126,6 +168,7 @@ func parseArgs(args []string) (Config, error) {
 	fs.DurationVar(&requestTimeout, "request-timeout", cfg.RequestTimeout, "per-LSP request timeout")
 	fs.DurationVar(&traversalTimeout, "traversal-timeout", cfg.TraversalTimeout, "call-graph traversal timeout")
 	fs.DurationVar(&lockWait, "lock-wait", cfg.LockWait, "max wait for java workspace lock before alternate workspace")
+	fs.DurationVar(&totalTimeout, "timeout", cfg.Timeout, "end-to-end analysis timeout")
 
 	flagArgs, inputArg := normalizeArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
@@ -147,7 +190,11 @@ func parseArgs(args []string) (Config, error) {
 	cfg.Input = input
 	cfg.Depth = depth
 	cfg.MaxNodes = maxNodes
+	cfg.MaxEdges = maxEdges
+	cfg.MaxBytes = maxBytes
+	cfg.MaxSourceLines = maxSourceLines
 	cfg.OutFile = outFile
+	cfg.Root = root
 	cfg.IncludeExternal = includeExternal
 	cfg.IncludeReads = includeReads || includeVariables
 	cfg.IncludeWrites = includeWrites || includeVariables
@@ -160,6 +207,7 @@ func parseArgs(args []string) (Config, error) {
 	cfg.RequestTimeout = requestTimeout
 	cfg.TraversalTimeout = traversalTimeout
 	cfg.LockWait = lockWait
+	cfg.Timeout = totalTimeout
 	cfg.Debug = debug || os.Getenv("LASER_DEBUG") == "1" || strings.EqualFold(os.Getenv("LASER_DEBUG"), "true")
 
 	if cfg.Depth < 1 {
@@ -168,8 +216,20 @@ func parseArgs(args []string) (Config, error) {
 	if cfg.MaxNodes < 1 {
 		return cfg, fmt.Errorf("Error: --max-nodes must be >= 1")
 	}
+	if cfg.MaxEdges < 1 {
+		return cfg, fmt.Errorf("Error: --max-edges must be >= 1")
+	}
+	if cfg.MaxBytes < 512 {
+		return cfg, fmt.Errorf("Error: --max-bytes must be >= 512")
+	}
+	if cfg.MaxSourceLines < 1 {
+		return cfg, fmt.Errorf("Error: --max-source-lines must be >= 1 (use --source none to disable excerpts)")
+	}
 	if !isPositiveDuration(cfg.InitTimeout) || !isPositiveDuration(cfg.IndexTimeout) || !isPositiveDuration(cfg.RequestTimeout) || !isPositiveDuration(cfg.TraversalTimeout) || !isPositiveDuration(cfg.LockWait) {
 		return cfg, fmt.Errorf("Error: timeout values must be > 0")
+	}
+	if !isPositiveDuration(cfg.Timeout) {
+		return cfg, fmt.Errorf("Error: --timeout must be > 0")
 	}
 
 	if both || (upstream && downstream) {
@@ -179,7 +239,18 @@ func parseArgs(args []string) (Config, error) {
 	} else if downstream {
 		cfg.Direction = DirectionDownstream
 	} else {
-		cfg.Direction = DirectionNone
+		switch strings.ToLower(direction) {
+		case "both":
+			cfg.Direction = DirectionBoth
+		case "upstream":
+			cfg.Direction = DirectionUpstream
+		case "downstream":
+			cfg.Direction = DirectionDownstream
+		case "none":
+			cfg.Direction = DirectionNone
+		default:
+			return cfg, fmt.Errorf("Error: unsupported direction %q (supported: both, upstream, downstream, none)", direction)
+		}
 	}
 
 	if jsonOut {
@@ -199,8 +270,33 @@ func parseArgs(args []string) (Config, error) {
 		cfg.Format = FormatJSON
 	case "compact":
 		cfg.Format = FormatCompact
+	case "stacktrace":
+		cfg.Format = FormatStacktrace
 	default:
-		return cfg, fmt.Errorf("Error: unsupported format %q (supported: markdown, json, compact)", format)
+		return cfg, fmt.Errorf("Error: unsupported format %q (supported: markdown, json, compact, stacktrace)", format)
+	}
+
+	switch strings.ToLower(verbosity) {
+	case "brief":
+		cfg.Verbosity = VerbosityBrief
+	case "normal":
+		cfg.Verbosity = VerbosityNormal
+	case "full":
+		cfg.Verbosity = VerbosityFull
+	default:
+		return cfg, fmt.Errorf("Error: unsupported verbosity %q (supported: brief, normal, full)", verbosity)
+	}
+	switch strings.ToLower(source) {
+	case "auto":
+		cfg.Source = SourceAuto
+	case "none":
+		cfg.Source = SourceNone
+	case "target":
+		cfg.Source = SourceTarget
+	case "neighbors":
+		cfg.Source = SourceNeighbors
+	default:
+		return cfg, fmt.Errorf("Error: unsupported source mode %q (supported: auto, none, target, neighbors)", source)
 	}
 
 	return cfg, nil
@@ -226,10 +322,11 @@ Examples:
   code-laser src/main/java/App.java:42 --downstream --show-abs-path --no-limitations
 
 Direction:
+	--direction <mode>     both, upstream, downstream, or none. Default: both.
   --upstream            Show callers of the target symbol.
   --downstream          Show calls made by the target symbol.
   --both                Show both directions.
-                        Without a direction flag, no call tree is expanded.
+	                        Direction aliases override --direction.
 
 Variable analysis:
   --read, --reads       Include variable and field reads in the target function.
@@ -237,7 +334,12 @@ Variable analysis:
   --variables           Include both reads and writes.
 
 Output:
-  --format markdown     Output format: markdown, json, or compact. Default: markdown.
+  --format compact      Output format: markdown, json, compact, or stacktrace. Default: compact.
+	--verbosity <level>   brief, normal, or full. Default: normal.
+	--source <mode>       auto, none, target, or neighbors. Default: auto.
+	--max-bytes <n>       Maximum serialized UTF-8 bytes. Default: 16000.
+	--max-source-lines <n> Maximum source excerpt lines. Default: 60.
+	--root <path>         Override detected project root.
   --md                  Alias for --format markdown.
   --json                Alias for --format json.
   --compact             Compact output for LLM context.
@@ -249,19 +351,21 @@ Output:
 Graph limits:
   --depth <n>           Recursive call depth. Default: 2.
   --max-nodes <n>       Maximum traversed nodes. Default: 100.
+	--max-edges <n>       Maximum collected edges. Default: 200.
   --include-external    Include external/stdlib/third-party symbols.
 
 Java/JDTLS stability:
   --init-timeout <d>       LSP spawn + initialize timeout. Default: 15s.
   --index-timeout <d>      Indexing readiness timeout. Default: 120s.
   --request-timeout <d>    Per-LSP request timeout. Default: 30s.
-  --traversal-timeout <d>  Total call-graph traversal timeout. Default: 60s.
+	--timeout <d>            End-to-end timeout. Default: 60s.
+	--traversal-timeout <d>  Call-graph traversal timeout. Default: 60s.
   --lock-wait <d>          Wait for cached jdtls workspace lock. Default: 30s.
   --no-fallback            Fail if LSP fails instead of source-only fallback.
   --debug                  Write debug trace to temp file. Also enabled by LASER_DEBUG=1.
 
 Supported languages:
-  go, rust, typescript, javascript, java
+  go, java, csharp, javascript, typescript, python
 `) + "\n"
 }
 
@@ -269,8 +373,16 @@ func normalizeArgs(args []string) ([]string, string) {
 	valueFlags := map[string]struct{}{
 		"-depth": {}, "--depth": {},
 		"-max-nodes": {}, "--max-nodes": {},
+		"-max-edges": {}, "--max-edges": {},
+		"-max-bytes": {}, "--max-bytes": {},
+		"-max-source-lines": {}, "--max-source-lines": {},
 		"-out": {}, "--out": {},
 		"-format": {}, "--format": {},
+		"-verbosity": {}, "--verbosity": {},
+		"-source": {}, "--source": {},
+		"-direction": {}, "--direction": {},
+		"-root": {}, "--root": {},
+		"-timeout": {}, "--timeout": {},
 		"-init-timeout": {}, "--init-timeout": {},
 		"-index-timeout": {}, "--index-timeout": {},
 		"-request-timeout": {}, "--request-timeout": {},

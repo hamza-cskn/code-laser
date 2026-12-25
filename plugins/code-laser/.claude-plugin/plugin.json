@@ -1,0 +1,8 @@
+{
+  "name": "code-laser",
+  "version": "0.1.0",
+  "description": "Navigate static callers and callees for a source location with Code Laser.",
+  "author": {
+    "name": "Local developer"
+  }
+}

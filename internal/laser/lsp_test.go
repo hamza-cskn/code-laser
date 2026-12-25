@@ -21,12 +21,12 @@ func TestReadyFromNotificationLanguageStatus(t *testing.T) {
 		"jsonrpc": "2.0",
 		"method":  "language/status",
 		"params": map[string]any{
-			"type": "Started",
+			"type": "ServiceReady",
 		},
 	}
 	b, _ := json.Marshal(msg)
 	if !readyFromNotification(b) {
-		t.Fatalf("expected language/status Started to mark ready")
+		t.Fatalf("expected language/status ServiceReady to mark ready")
 	}
 }
 
@@ -42,8 +42,8 @@ func TestReadyFromNotificationProgressEnd(t *testing.T) {
 		},
 	}
 	b, _ := json.Marshal(msg)
-	if !readyFromNotification(b) {
-		t.Fatalf("expected progress end with import title to mark ready")
+	if readyFromNotification(b) {
+		t.Fatalf("progress end can precede JDT service readiness")
 	}
 }
 
